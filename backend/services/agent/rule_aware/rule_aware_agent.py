@@ -433,6 +433,13 @@ class RuleAwareAgent(BaseAgent):
                 detail["audit_status"] = "error"
             else:
                 detail["audit_status"] = "pending"
+                offline = os.getenv("AUDIT_OFFLINE", "false").strip().lower() in ("true", "1", "yes")
+                if self.enable_llm_audit and self.llm_auditor and not offline:
+                    try:
+                        decision["llm_audit"] = self.llm_auditor.audit_round(audit, trace)
+                        detail["audit_status"] = "complete"
+                    except Exception as exc:
+                        detail.update(audit_status="error", audit_error=type(exc).__name__)
 
         # Log final decision
         agent_logger.info("=== Final Decision ===")

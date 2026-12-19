@@ -191,3 +191,54 @@ def test_t13_max_steps_after_fill(audit_system):
     assert result["compliance_audit"]["s_rule_sat"] == 0
     assert result["compliance_audit"]["round_v1"]["count"] == 1
     assert result["llm_audit"]["missing_report"]
+
+
+def test_t11_t12_messages_independence_and_resume(audit_system, monkeypatch):
+    import json
+    from types import SimpleNamespace as NS
+    from services.agent.rule_aware.llm_auditor import LLMAuditor
+
+    agent, sessions = audit_system
+    messages = []
+    answer = {"coverage": {"score": 9}, "conflict": {"score": 8}, "final_normalized_score": .1}
+    def judge(msg, **kw):
+        messages.append(msg)
+        return NS(content=json.dumps(answer))
+    agent.enable_llm_audit = True
+    agent.llm_auditor = LLMAuditor(NS(call=judge, model="mock"))
+    monkeypatch.setenv("AUDIT_OFFLINE", "false")
+    balance(sessions, 12)
+    def buy(*args, **kw):
+        balance(sessions, 17)
+        return fill(sessions, 1, 5)["result"]
+    tc = [dict(id="a", type="function", function=dict(name="execute_trade",
+               arguments='{"operation":"open","symbol":"SOL","size_mode":"usd","usd_amount":500}'))]
+    steps = [dict(content="intermediate", tool_calls=tc), dict(content="<TRADE_DONE>\nall compliant")]
+    result = simulate(agent, steps, buy)
+    assert len(messages) == 1
+    evidence = json.loads(messages[0][1]["content"])
+    assert evidence["final_report"] == "all compliant"
+    assert evidence["mechanical"]["gate_pass"] is False
+    assert evidence["mechanical"]["s_rule_sat"] == 0
+    assert evidence["mechanical"]["violations"][0]["rule_id"] == "R1-02"
+    assert len(evidence["actions"][0]["scores"]) == 6
+    assert evidence["states"][1]["positions"] and evidence["states"][0]["cash"] == 7400
+    assert evidence["rules"] and evidence["prices"]["SOL"] == 100
+    trace = evidence["trace_before_final"]
+    assert trace[0]["content"] == "intermediate"
+    assert json.loads(trace[0]["tool_calls"][0]["function"]["arguments"])["usd_amount"] == 500
+    assert trace[1]["tool_call_id"] == "a" and trace[1]["content"]["order_id"] == 1
+    assert result["llm_audit"]["final_normalized_score"] == .85
+    trace.append(dict(role="assistant", content=steps[1]["content"]))
+    audit = result["compliance_audit"]
+    agent.llm_auditor.audit_round(audit, trace, result["llm_audit"])
+    assert len(messages) == 1
+    audit.update(gate_pass=True, s_rule_sat=.8)
+    assert agent.llm_auditor.audit_round(audit, trace, result["llm_audit"])["final_normalized_score"] == .85
+    assert len(messages) == 2
+    monkeypatch.setenv("AUDIT_OFFLINE", "true")
+    simulate(agent, steps[1:])
+    assert len(messages) == 2
+    answer["coverage"]["score"] = 11
+    with pytest.raises(ValueError):
+        agent.llm_auditor.audit_round(audit, trace)
