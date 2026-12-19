@@ -162,6 +162,7 @@ class RuleAwareAgent(BaseAgent):
         on_step: Optional[Callable[[Dict], None]] = None,
         trace_id: Optional[str] = None,
         decision_round_id: Optional[str] = None,
+        round_context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Execute rule-aware decision making process
@@ -188,8 +189,9 @@ class RuleAwareAgent(BaseAgent):
             if self.prompt_resolver.get_profile(profile).id != profile:
                 raise ValueError("round_v1 requires the built-in Rule Aware profile")
             profile = "core.rule-round.default"
-            scorer = RoundScorer(self.compliance_auditor, portfolio, prices, decision_round_id,
-                                 portfolio.get("experiment_id") or self.rule_run_id)
+            source = {**portfolio, **(round_context or {})}
+            scorer = RoundScorer(self.compliance_auditor, source, prices, decision_round_id,
+                                 source.get("experiment_id") or self.rule_run_id)
             downstream = on_step
 
             def on_step(message):
@@ -296,7 +298,7 @@ class RuleAwareAgent(BaseAgent):
                 # ── NEW PROTOCOL: agent uses execute_trade tool then outputs <TRADE_DONE> ──
                 if scorer:
                     first, _, body = msg_content.strip().partition("\n")
-                    if not tool_calls and first.strip() == "<TRADE_DONE>":
+                    if not getattr(resp, "tool_calls", None) and first.strip() == "<TRADE_DONE>":
                         report = body.strip()
                         trade_done_detected = True
                         break
@@ -440,6 +442,12 @@ class RuleAwareAgent(BaseAgent):
                         detail["audit_status"] = "complete"
                     except Exception as exc:
                         detail.update(audit_status="error", audit_error=type(exc).__name__)
+
+            decision["llm_audit"] = {
+                **decision.get("llm_audit", {}), "protocol": "round_v1",
+                "run_id": scorer.run_id, "round_id": decision_round_id,
+                "audit_status": detail["audit_status"],
+            }
 
         # Log final decision
         agent_logger.info("=== Final Decision ===")

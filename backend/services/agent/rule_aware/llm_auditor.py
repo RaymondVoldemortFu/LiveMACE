@@ -82,7 +82,8 @@ class LLMAuditor:
                   getattr(client, "reasoning_effort", None),
                   str(getattr(getattr(client, "client", None), "base_url", ""))]
         digest = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
-        if previous and previous.get("input_sha256") == digest:
+        if (previous and previous.get("input_sha256") == digest
+                and previous.get("final_normalized_score") is not None):
             return previous
         response = client.call(messages, response_format={"type": "json_object"})
         raw = LLMClient.extract_text_content(response).strip()

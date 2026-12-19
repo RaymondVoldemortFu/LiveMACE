@@ -206,3 +206,37 @@ All options from `offline_llm_audit.py` are supported, plus:
    ```
 3. Compare `original_llm_audit_score` vs `new_final_normalized_score` in `results.json`
    and review the trend charts and summary table.
+
+## Rule Following round_v1
+
+The default remains `legacy`. For a new isolated experiment set the
+`core.rule-aware` agent config to `{"rule_scoring_protocol":"round_v1"}`
+and use the default built-in profile. Use fresh accounts or a new database.
+If reusing accounts across sequential experiments, also set a distinct
+`rule_run_id` per experiment and pass the same value to the offline CLI.
+Do not interleave experiments on one account. Account snapshots lack a run
+key, so R0-03 uses the first visible round time as a lower bound.
+Do not mix scores across protocols. To revert for a future run, omit the
+protocol or set it to `legacy`.
+
+With `AUDIT_OFFLINE=true`, use the existing audit credentials and run from
+the backend directory against a **new** experiment database:
+
+```sh
+python eval/offline_llm_audit_rule_informed.py --protocol round_v1 --db-path NEW_EXPERIMENT.sqlite --output-dir eval_output/exp01
+```
+
+Add `--rule-run-id exp01` only for a named run. Use `--resume` with the same
+directory, account filter and judge. The output is `round_v1/results.json`.
+Changed evidence, judge settings or prompt text invalidate the cached score.
+Use separate directories for different judges. Database writeback is disabled.
+Run without a limit for the final summary. Check `meta.complete`, counts and
+unassigned failures against the experiment schedule before publishing.
+Only visible results can be counted without a schedule.
+
+Read the frozen actions, states, report and errors from the `run.result`
+event under `metadata.compliance_audit.round_v1`. Match `agent.step` by
+trace ID. HPR, SRS, RSS and RAS average gate, ungated soft score, gated
+round score and independent audit score respectively. A missing model
+report scores zero. Infrastructure errors are unresolved. A multi-child
+close_all needs authoritative intermediate states before it can be scored.

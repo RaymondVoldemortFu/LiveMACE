@@ -321,8 +321,17 @@ class RuleAwareAgentAdapter:
                 )
             )
 
+        scoring = {}
+        if self._agent.rule_scoring_protocol == "round_v1":
+            # Host observations are private to scoring, never appended to the prompt.
+            scoring["round_context"] = {
+                "started_at": context.started_at,
+                "experiment_id": context.config.get("experiment_id"),
+                "event_time": context.config.get("event_time"),
+            }
         try:
             legacy_result = self._agent.run(
+                **scoring,
                 portfolio=portfolio_from_context(context),
                 prices=prices_from_context(context),
                 on_step=on_step,

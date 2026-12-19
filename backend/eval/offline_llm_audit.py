@@ -341,6 +341,14 @@ def _build_audit_extra_body(
     return extra_body or None
 
 
+def _round_metadata(record):
+    try:
+        value = json.loads(record.llm_audit_json or "{}")
+    except (TypeError, ValueError):
+        return None
+    return value if isinstance(value, dict) and value.get("protocol") == "round_v1" else None
+
+
 def _reconstruct_agent_output(db: Session, trace_id: str) -> str:
     """
     Reconstruct the full agent reasoning text from AgentTrace rows.
@@ -801,7 +809,8 @@ def run_offline_audit(
         if not force_reaudit:
             q = q.filter(RuleEvaluationResult.llm_audit_score.is_(None))
         q = q.order_by(RuleEvaluationResult.ts.asc())
-        records = q.all()
+        # round_v1 needs the frozen event and full tool evidence.
+        records = [row for row in q.all() if not _round_metadata(row)]
         skipped_completed = 0
         if completed_record_ids:
             before_filter = len(records)
