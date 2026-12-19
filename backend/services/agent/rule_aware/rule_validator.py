@@ -365,9 +365,12 @@ class RuleValidator:
             if account_id and get_db and AccountSnapshot:
                 db = next(get_db())
                 try:
-                    today_start = datetime.now(timezone.utc).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+                    reference = portfolio.get("round_time") or datetime.now(timezone.utc)
+                    today_start = reference.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
                     prev_snapshot = db.query(AccountSnapshot).filter(
                         AccountSnapshot.account_id == account_id,
+                        *([AccountSnapshot.ts >= portfolio["history_start"]]
+                          if "history_start" in portfolio else []),
                         AccountSnapshot.ts < today_start
                     ).order_by(AccountSnapshot.ts.desc()).first()
 
