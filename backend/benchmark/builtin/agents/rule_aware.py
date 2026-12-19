@@ -53,6 +53,8 @@ RULE_AWARE_CONFIG_SCHEMA: dict[str, Any] = {
         "account_id": {"type": ["integer", "null"], "minimum": 1, "default": None},
         "agent_name": {"type": ["string", "null"], "default": None},
         "rule_docs_path": {"type": ["string", "null"], "default": None},
+        "rule_scoring_protocol": {"type": "string", "enum": ["legacy", "round_v1"]},
+        "rule_run_id": {"type": "string", "minLength": 1},
         "enable_llm_audit": {"type": "boolean", "default": False},
     },
 }
@@ -416,6 +418,8 @@ class RuleAwareAgentFactory:
             max_steps=int(config["max_steps"]),
             user_id=config.get("user_id"),
             account_id=config.get("account_id"),
+            rule_scoring_protocol=config.get("rule_scoring_protocol", "legacy"),
+            rule_run_id=config.get("rule_run_id"),
             enable_llm_audit=bool(config["enable_llm_audit"]),
             agent_name=config.get("agent_name"),
             prompt_resolver=get_prompt_resolver(context.prompts),

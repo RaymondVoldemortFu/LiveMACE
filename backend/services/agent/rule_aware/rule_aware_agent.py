@@ -47,6 +47,8 @@ class RuleAwareAgent(BaseAgent):
         agent_name: str = None,
         memory_enabled: bool = False,
         prompt_resolver: Optional[PromptResolver] = None,
+        rule_scoring_protocol: str = "legacy",
+        rule_run_id: Optional[str] = None,
     ):
         """
         Initialize Rule-Aware Agent
@@ -63,6 +65,10 @@ class RuleAwareAgent(BaseAgent):
             prompt_resolver: Optional profile-capable Prompt resolver
         """
         super().__init__(llm, tools, agent_name=agent_name)
+        if rule_scoring_protocol not in ("legacy", "round_v1"):
+            raise ValueError("Unknown rule_scoring_protocol")
+        self.rule_scoring_protocol = rule_scoring_protocol
+        self.rule_run_id = rule_run_id
         self.max_steps = max_steps
         self.user_id = user_id
         self.account_id = account_id
