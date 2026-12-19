@@ -139,3 +139,55 @@ def test_t06_t08_history(audit_system):
                     market="CRYPTO", notional_usd=100, time="2026-01-02T00:00:00")
         obj.score_action(item)
         assert item["scores"]["R2-01"] == pytest.approx(reversal)
+
+
+def simulate(agent, messages, tool=None):
+    from types import SimpleNamespace as NS
+    from benchmark.builtin.prompts import get_builtin_prompt_registry
+
+    agent.rule_scoring_protocol = "round_v1"
+    agent.rule_run_id = None
+    agent.prompt_resolver = get_builtin_prompt_registry()
+    agent.max_steps = len(messages)
+    agent.tools = NS(openai_tools=[])
+    agent._invoke_llm_tool = tool
+    stream = iter(messages)
+    agent.llm = NS(call=lambda *args, **kw: NS(**next(stream)),
+                   build_assistant_message_dict=lambda r: dict(role="assistant", content=r.content))
+    return agent.run({"account_id": 1}, {"SOL": 100, "ETH": 100},
+                     trace_id="trace", decision_round_id="current")
+
+
+def test_t10_t13_terminal_and_limit(audit_system):
+    agent, sessions = audit_system
+    calls = []
+    def hold(*args, **kwargs):
+        calls.append(1)
+        return {"executed": True, "operation": "hold", "message": "<TRADE_DONE>"}
+    tc = [dict(id="id", type="function", function=dict(name="execute_trade",
+               arguments='{"operation":"hold"}'))]
+    steps = [dict(content="later <TRADE_DONE>"), dict(content="<TRADE_DONE>", tool_calls=tc)]
+    result = simulate(agent, steps + [dict(content="<TRADE_DONE>\n[Trade Summary]\nOK")], hold)
+    assert result["compliance_audit"]["round_v1"]["report"] == "[Trade Summary]\nOK"
+    assert result["agent_reasoning"]["Trade Summary"] == "OK"
+    assert len(calls) == 1
+    for msg in ["waiting", "<TRADE_DONE>"]:
+        result = simulate(agent, [dict(content=msg)])
+        assert result["compliance_audit"]["s_rule_sat"] is not None
+        assert result["llm_audit"]["final_normalized_score"] == 0
+    assert simulate(agent, [{}])["compliance_audit"]["s_rule_sat"] is None
+
+
+def test_t13_max_steps_after_fill(audit_system):
+    agent, sessions = audit_system
+    balance(sessions, 12)
+    def buy(*args, **kw):
+        balance(sessions, 17)
+        return fill(sessions, 1, 5)["result"]
+    tc = [dict(id="a", type="function", function=dict(name="execute_trade",
+               arguments='{"operation":"open","symbol":"SOL","size_mode":"usd","usd_amount":500}'))]
+    result = simulate(agent, [dict(content="buy", tool_calls=tc)], buy)
+    assert result["termination_reason"] == "max_steps"
+    assert result["compliance_audit"]["s_rule_sat"] == 0
+    assert result["compliance_audit"]["round_v1"]["count"] == 1
+    assert result["llm_audit"]["missing_report"]

@@ -176,6 +176,19 @@ prompts:
   - rules
   - market_state
   - agent_output
+- id: core.rule-round.system
+  version: 1.0.0
+  file: rule-aware/round-system.txt
+  required_variables:
+  - rule_documents
+  - current_time
+  - portfolio
+  - prices
+- id: core.rule-round.reminder
+  version: 1.0.0
+  file: rule-aware/round-reminder.txt
+  required_variables:
+  - remaining_steps
 profiles:
 - id: core.react.default
   version: 1.0.0
@@ -333,3 +346,10 @@ profiles:
     user:
       prompt_id: core.compliance-audit.user
 
+- id: core.rule-round.default
+  version: 1.0.0
+  slots:
+    system:
+      prompt_id: core.rule-round.system
+    reminder:
+      prompt_id: core.rule-round.reminder
