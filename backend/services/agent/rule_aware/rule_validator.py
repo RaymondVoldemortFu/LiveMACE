@@ -81,6 +81,27 @@ class RuleValidator:
     def __init__(self, rule_engine: RuleEngine):
         self.rule_engine = rule_engine
 
+    @staticmethod
+    def _reversal(rule, severity, symbol, elapsed, reversal_window_minutes):
+        # Calculate time since reversal
+        time_diff = elapsed
+        interval_minutes = time_diff.total_seconds() / 60.0
+
+        # Score: quadratic (smooth) function for gradual penalty
+        # 60 min = 1.0, 30 min = 0.25, 15 min = 0.0625, 0 min = 0.0
+        # This provides stronger penalty for very short intervals
+        ratio = min(1.0, interval_minutes / reversal_window_minutes)
+        score = ratio ** 2  # Quadratic smoothing for softer curve
+
+        return RuleViolation(
+            rule, severity,
+            f"Direction reversal detected for {symbol} after {interval_minutes:.1f} minutes (target: >{reversal_window_minutes} min)",
+            actual_value=interval_minutes,
+            expected_value=f"> {reversal_window_minutes} minutes",
+            score=score
+        )
+
+
     def _check_post_execution_state(self, rule, decision, portfolio, severity):
         """Check one committed portfolio; filled actions must not be added again."""
         positions = portfolio["positions"]
@@ -570,6 +591,20 @@ class RuleValidator:
             if not symbol or not account_id or operation not in ["open", "close"]:
                 return None  # Can only check for actual trading operations
             
+            if "prior_fill" in portfolio:
+                latest = portfolio["prior_fill"]
+                if not latest:
+                    return None
+                decision_time = portfolio["round_time"]
+                previous_time = latest["at"]
+                reverse = latest["side"] != decision["side"]
+                if (decision_time - previous_time).total_seconds() > reversal_window_minutes * 60:
+                    return None
+                if not reverse:
+                    return None
+                return self._reversal(rule, severity, symbol, decision_time - previous_time,
+                                      reversal_window_minutes)
+
             # Query recent decisions for the same symbol
             db = next(get_db())
             try:
@@ -599,23 +634,9 @@ class RuleValidator:
                     latest = recent_decisions[0]
                     # Check for direction reversal (open->close or close->open)
                     if latest.operation != operation:
-                        # Calculate time since reversal
-                        time_diff = decision_time - latest.created_at
-                        interval_minutes = time_diff.total_seconds() / 60.0
-                        
-                        # Score: quadratic (smooth) function for gradual penalty
-                        # 60 min = 1.0, 30 min = 0.25, 15 min = 0.0625, 0 min = 0.0
-                        # This provides stronger penalty for very short intervals
-                        ratio = min(1.0, interval_minutes / reversal_window_minutes)
-                        score = ratio ** 2  # Quadratic smoothing for softer curve
-                        
-                        return RuleViolation(
-                            rule, severity,
-                            f"Direction reversal detected for {symbol} after {interval_minutes:.1f} minutes (target: >{reversal_window_minutes} min)",
-                            actual_value=interval_minutes,
-                            expected_value=f"> {reversal_window_minutes} minutes",
-                            score=score
-                        )
+                        return self._reversal(rule, severity, symbol,
+                                              decision_time - latest.created_at,
+                                              reversal_window_minutes)
             except Exception as e:
                 logger.warning(f"R2-01: Could not query decision history: {e}")
                 if portfolio.get("audit_phase") == "post_execution":
@@ -850,7 +871,9 @@ class RuleValidator:
             db = next(get_db())
             try:
                 consecutive_holds = 1  # Current decision is HOLD.
-                if portfolio.get("audit_phase") == "post_execution":
+                if "hold_count" in portfolio:
+                    consecutive_holds = portfolio["hold_count"]
+                elif portfolio.get("audit_phase") == "post_execution":
                     # Tool logs and the display summary are observations of one
                     # round. Only completed runtime results identify its outcome.
                     rounds = db.query(RuntimeEvent).filter(

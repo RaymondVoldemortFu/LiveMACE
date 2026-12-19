@@ -64,9 +64,10 @@ def test_t03_t07_transient_and_duplicate(audit_system):
     obj.observe("a", **item)
     balance(sessions, 13)
     obj.observe("b", **fill(sessions, 2, 4, "SELL"))
+    assert obj.finish("trade_done")["s_rule_sat"] == 0
     assert [s["cash"] for s in obj.states] == [7400, 6900, 7300]
     assert [x["notional_usd"] for x in obj.actions] == [500, 400]
-    assert [(x["state"], x["rule_id"]) for x in obj.violations] == [(1, "R1-02")]
+    assert [(x["state"], x["rule_id"]) for x in obj.violations if x["severity"] == "CRITICAL"] == [(1, "R1-02")]
 
 
 def test_t04_initial_breach(audit_system):
@@ -86,3 +87,55 @@ def test_t05_rejection(audit_system):
     obj.observe("b", **trade("SOL", 2500, executed=False))
     assert [v["rule_id"] for v in obj.violations] == ["R0-04"]
     assert not obj.actions
+
+
+def test_t02_t09_frozen_curves(audit_system):
+    from services.agent.rule_aware.round_scoring import aggregate
+
+    obj = scorer(audit_system[0])
+    for i, amount in enumerate((500, 100, 1500)):
+        action = dict(operation="open", state=0, symbol="SOL", market="CRYPTO",
+                      order_id=str(i), side="BUY", notional_usd=amount,
+                      time="2026-01-01T00:00:00")
+        obj.score_action(action)
+        obj.actions.append(action)
+    assert obj.actions[2]["scores"]["R2-04"] == pytest.approx(.99691358)
+    actions = obj.actions[:2]
+    assert aggregate(actions, False)[0]["rule_scores"]["R2-05"] == pytest.approx(.47)
+    for action in actions:
+        for k in action["scores"]:
+            if k != "R2-05":
+                action["scores"][k] = 1
+    assert aggregate(actions, False)[1] == pytest.approx(10.94/12)
+    assert aggregate(actions, True)[1] == 0
+
+
+def test_t06_t08_history(audit_system):
+    import json
+    from database.models import RuntimeEvent, AccountSnapshot
+    from datetime import datetime
+
+    agent, sessions = audit_system
+    with sessions() as db:
+        db.add(AccountSnapshot(account_id=1, ts=datetime(2026, 1, 1, 22),
+                               total_equity=12000, cash=12000, positions_value=0))
+        for i, run in enumerate(("A", "B")):
+            data = dict(run_id=run, time=f"2026-01-01T{21+2*i}:00:00", hold_count=2+i,
+                        actions=[dict(order_id="1", time="2026-01-01T23:30:00",
+                                      market="CRYPTO", symbol="SOL", side="BUY" if not i else "SELL")])
+            payload = {"metadata": {"compliance_audit": {"round_v1": data}}}
+            db.add(RuntimeEvent(id=str(i), account_id=1, decision_round_id=str(i),
+                                trace_id=str(i), event_type="run.result", sequence=1,
+                                payload=json.dumps(payload)))
+        db.commit()
+    for run, expected, reversal, drawdown in [("A", 5/9, .25, True), ("B", 0, 1, False),
+                                                ("C", 1, 1, False)]:
+        obj = RoundScorer(agent.compliance_auditor, dict(account_id=1, event_time="2026-01-02"),
+                          {"SOL": 100, "ETH": 100}, "new", run)
+        obj.begin()
+        assert any(v["rule_id"] == "R0-03" for v in obj.violations) == drawdown
+        assert obj.finish("hold")["r2_results"]["rule_scores"]["R2-06"] == pytest.approx(expected)
+        item = dict(operation="close", state=0, order_id="3", symbol="SOL", side="SELL",
+                    market="CRYPTO", notional_usd=100, time="2026-01-02T00:00:00")
+        obj.score_action(item)
+        assert item["scores"]["R2-01"] == pytest.approx(reversal)

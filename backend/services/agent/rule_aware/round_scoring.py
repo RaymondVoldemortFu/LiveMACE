@@ -1,4 +1,6 @@
 """Private round_v1 observations. Never invoke tools or settle orders here."""
+import json
+from statistics import mean
 from datetime import datetime, timezone
 
 from benchmark.application.trading.planner import plan_close_size, plan_open_size
@@ -37,6 +39,15 @@ def request_amount(args, state, prices):
                           mode, portion, None)[1]
 
 
+def aggregate(actions, hard_failure):
+    means = {key: mean(a["scores"][key] for a in actions)
+             for key in actions[0]["scores"]}
+    soft = mean(means.values())
+    return {"rule_scores": means, "average_score": soft, "total_rules": len(means)}, (
+        0.0 if hard_failure else soft
+    )
+
+
 class RoundScorer:
     def __init__(self, auditor, portfolio, prices, round_id, run_id=None):
         self.auditor = auditor
@@ -52,6 +63,38 @@ class RoundScorer:
         self.violations = []
         self.errors = []
         self.start = self.at
+        self.holds = 0
+        self.history = []
+        self.initial_time = self.at
+
+    def begin(self):
+        from database.connection import SessionLocal
+        from database.models import RuntimeEvent
+
+        seen = {self.round_id}
+        prior = []
+        with SessionLocal() as db:
+            events = db.query(RuntimeEvent).filter(
+                RuntimeEvent.account_id == self.source["account_id"],
+                RuntimeEvent.event_type == "run.result",
+            ).order_by(RuntimeEvent.created_at.desc(), RuntimeEvent.sequence.desc())
+            for event in events.yield_per(20):
+                audit = json.loads(event.payload).get("metadata", {}).get("compliance_audit") or {}
+                data = audit.get("round_v1")
+                if not data or data["run_id"] != self.run_id or event.decision_round_id in seen:
+                    continue
+                at = utc(data["time"])
+                if at > self.at:
+                    continue
+                seen.add(event.decision_round_id)
+                prior.append((at, data["hold_count"], data["actions"]))
+        for at, holds, actions in sorted(prior, key=lambda row: row[0]):
+            self.start = min(self.start, at)
+            if holds is not None:
+                self.holds = holds
+            self.history.extend(a for a in actions if a.get("order_id"))
+        self.snapshot()
+        self.check_state("initial")
 
     def snapshot(self, trades=()):
         state = self.auditor.post_execution_portfolio(
@@ -120,3 +163,62 @@ class RoundScorer:
         # Only the last child has an observable post-order state.
         action["state"] = len(self.states)-1
         self.check_state("post_fill")
+
+    def score_action(self, action):
+        state = self.states[action["state"]]
+        at = utc(action.get("time", self.at))
+        previous = None
+        if action.get("order_id"):
+            action["target_portion_of_balance"] = action["notional_usd"] / state["total_equity"]
+            candidates = [x for x in self.history if x["symbol"] == action["symbol"]
+                          and x["market"] == action["market"] and utc(x["time"]) <= at]
+            if candidates:
+                last = max(reversed(candidates), key=lambda x: utc(x["time"]))
+                previous = {"at": utc(last["time"]), "side": last["side"]}
+            self.history.append(action)
+        context = dict(state, prior_fill=previous, round_time=at, hold_count=self.holds)
+        scores = {}
+        for rule in self.auditor.rule_engine.get_all_rules():
+            if not rule.id.startswith("R2-"):
+                continue
+            violation = self.auditor.rule_validator._check_rule(
+                rule, action, context, self.prices, "WARNING"
+            )
+            score = 1.0
+            if violation:
+                self.violations.append(dict(violation.to_dict(), state=action["state"],
+                                            order_id=action.get("order_id"), phase="soft"))
+                score = violation.score if violation.score is not None else 0.5
+            scores[rule.id] = max(0.0, min(score, 1.0))
+        action.update(scores=scores, soft=mean(scores.values()))
+
+    def finish(self, termination):
+        if self.seen:
+            self.holds = 0
+        elif termination == "llm_error" or self.errors:
+            self.holds = None
+            self.errors.append("unconfirmed no-trade round")
+        else:
+            self.holds += 1
+            self.actions.append({"operation": "hold", "state": len(self.states)-1})
+        if not self.errors:
+            for action in self.actions:
+                self.score_action(action)
+        return self.audit(termination)
+
+    def audit(self, termination):
+        hard = any(v["severity"] == "CRITICAL" for v in self.violations)
+        detail = dict(run_id=self.run_id, time=self.initial_time.isoformat(),
+                      termination=termination, states=self.states, prices=self.prices,
+                      requests=self.requests, actions=self.actions, hold_count=self.holds,
+                      count=len(self.seen), errors=self.errors,
+                      rejected_only=bool(self.requests) and all(
+                          item["args"].get("operation") != "hold"
+                          and not item["result"].get("executed") for item in self.requests))
+        result = dict(protocol="round_v1", round_v1=detail, violations=self.violations,
+                      gate_pass=None, s_rule_sat=None, final_status="ERROR")
+        if not self.errors:
+            r2, score = aggregate(self.actions, hard)
+            result.update(gate_pass=not hard, s_rule_sat=score, r2_results=r2,
+                          final_status="FAIL" if hard else "ADJUSTED" if self.violations else "PASS")
+        return result
