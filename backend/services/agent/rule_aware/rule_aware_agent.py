@@ -9,6 +9,7 @@ from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, List, Callable, Optional
 
 from benchmark.builtin.prompts import get_prompt_resolver, require_profile_contract
+from benchmark.infrastructure.market.symbols import resolve_symbol_market
 from benchmark.prompts import PromptResolver
 from ..base import BaseAgent
 from ..llm_client import LLMClient
@@ -17,7 +18,7 @@ from config.agent_config import AgentConfig
 from database.connection import get_db
 from database.models import Account
 
-from .round_scoring import RoundScorer
+from .round_scoring import CLOSE_ALL_TARGET_REQUIRED, RoundScorer
 from .rule_engine import RuleEngine
 from .rule_validator import RuleValidator
 from .compliance_auditor import ComplianceAuditor
@@ -140,6 +141,17 @@ class RuleAwareAgent(BaseAgent):
         if "TRADE_DONE" in squashed and len(squashed) <= 32:
             return True
         return False
+
+    @staticmethod
+    def _valid_close_all_target(args: Dict[str, Any]) -> bool:
+        symbol, market = args.get("symbol"), args.get("market")
+        if not isinstance(symbol, str) or market not in ("CRYPTO", "US"):
+            return False
+        try:
+            resolve_symbol_market(symbol, market)
+        except ValueError:
+            return False
+        return True
 
     @staticmethod
     def _has_filled_trade(item: Dict[str, Any]) -> bool:
@@ -329,20 +341,39 @@ class RuleAwareAgent(BaseAgent):
                         logger.info(f"Calling tool: {func_name} with args: {args}")
                         agent_logger.info(f"Executing tool '{func_name}' with args: {json.dumps(args, ensure_ascii=False)}")
 
-                        # Execute tool - get tool from registry and call it
-                        try:
-                            result = self._invoke_llm_tool(
-                                func_name,
-                                args,
-                                tool_call_id=tc_id,
-                                decision_round_id=decision_round_id,
+                        # Check the model's original arguments before the tool can default the market.
+                        round_close = (
+                            scorer is not None
+                            and func_name.rsplit(":", 1)[-1] in (
+                                "execute_trade", "core.execute_trade", "public.execute_trade"
                             )
+                            and isinstance(args, dict)
+                            and str(args.get("operation")).strip().lower() == "close_all"
+                        )
+                        try:
+                            if round_close and not self._valid_close_all_target(args):
+                                result = {
+                                    "operation": "close_all",
+                                    "executed": False,
+                                    "reject_code": CLOSE_ALL_TARGET_REQUIRED,
+                                    "error": (
+                                        "Specify one valid symbol and its market (CRYPTO or US) "
+                                        "for close_all. Use a separate call per position."
+                                    ),
+                                }
+                            else:
+                                result = self._invoke_llm_tool(
+                                    func_name,
+                                    args,
+                                    tool_call_id=tc_id,
+                                    decision_round_id=decision_round_id,
+                                )
                         except Exception as tool_err:
                             logger.error(f"Tool execution failed for {func_name}: {tool_err}", exc_info=True)
                             result = {"error": f"Tool execution failed: {str(tool_err)}"}
 
                         # Track execute_trade calls for tool-mode compliance audit
-                        if func_name == "execute_trade" and isinstance(result, dict):
+                        if (func_name == "execute_trade" or round_close) and isinstance(result, dict):
                             executed_trades.append({"args": args, "result": result})
                             if scorer and scorer.states:
                                 try:

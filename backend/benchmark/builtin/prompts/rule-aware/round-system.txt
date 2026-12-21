@@ -88,7 +88,9 @@ TRADE EXECUTION TOOL:
   - USD-based sizing: size_mode="usd" + usd_amount
   - Quick actions:
     - operation="all_in" for full-position entry
-    - operation="close_all" for liquidation
+    - operation="close_all" closes one symbol per call. Explicitly provide both
+      symbol and market ("CRYPTO" or "US"). To liquidate multiple positions,
+      make a separate call for each and include all results in one final report.
   You can call execute_trade multiple times in one decision process.
 
 **CRITICAL Trade Constraints:**

@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 
 from benchmark.application.trading.planner import plan_close_size
 
+CLOSE_ALL_TARGET_REQUIRED = "CLOSE_ALL_TARGET_REQUIRED"
+
 
 def utc(value=None):
     if value is None:
@@ -235,6 +237,10 @@ class RoundScorer:
             sequence=len(self.requests) + 1,
         )
         self.requests.append(request)
+        # A rejected close_all may contain non-string target fields. Keep the raw
+        # request for audit without trying to normalize a nonexistent fill.
+        if result.get("executed") is False and result.get("reject_code") == CLOSE_ALL_TARGET_REQUIRED:
+            return
         args = normalized_request(args)
         op = args["operation"]
         if op == "hold":

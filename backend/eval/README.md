@@ -219,6 +219,11 @@ key, so R0-03 uses the first visible round time as a lower bound.
 Do not mix scores across protocols. To revert for a future run, omit the
 protocol or set it to `legacy`.
 
+For Rule Aware under `round_v1`, each `close_all` call requires one explicit
+`symbol` and its `market` (`CRYPTO` or `US`). Invalid targets are rejected
+before execution. To close multiple positions, issue separate calls in the
+same round and summarize all results in one final report.
+
 With `AUDIT_OFFLINE=true`, use the existing audit credentials and run from
 the backend directory against a **new** experiment database:
 

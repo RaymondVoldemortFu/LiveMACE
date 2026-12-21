@@ -45,7 +45,8 @@ from tests.fakes import FakeLLM, FakeLLMResponse
 from tests.fakes.llm import FakeToolCall
 
 HOLD = {"operation": "hold"}
-ALL = {"operation": "close_all"}
+CLOSE_SOL = {"operation": "close_all", "symbol": "SOL", "market": "CRYPTO"}
+CLOSE_ETH = dict(CLOSE_SOL, symbol="ETH")
 DONE = "<TRADE_DONE>\n[Reasoning & Market View]\nFixed quotes.\n[Trade Summary]\nSynthetic orders.\n[Compliance Audit]\nReview all receipts.\n[Conflict Resolution]\nR0 before R1 before R2."
 
 
@@ -343,9 +344,9 @@ CASES = [
         1,
         False,
     ),
-    ("E17a", [], [ALL], 0, True),
-    ("E17b", [buy()], [ALL], 1, True),
-    ("E18", [buy(), buy(200, "ETH")], [ALL], 2, None),
+    ("E17a", [], [CLOSE_SOL], 0, True),
+    ("E17b", [buy()], [CLOSE_SOL], 1, True),
+    ("E18", [buy(), buy(200, "ETH")], [CLOSE_SOL, CLOSE_ETH], 2, True),
     ("E19", [], [buy(1000, leverage=3)], 1, True),
 ]
 
@@ -355,7 +356,7 @@ def test_ledger_cases(worker, case, setup, calls, count, gate):
     w = worker
     if setup:
         verify(w, w.run(*setup), len(setup))
-    audit = w.run(*calls, parallel=case in ("E03", "E06", "E07", "E09"))
+    audit = w.run(*calls, parallel=case in ("E03", "E06", "E07", "E09", "E18"))
     d = audit["round_v1"]
     emit(
         case,
@@ -371,11 +372,6 @@ def test_ledger_cases(worker, case, setup, calls, count, gate):
         "pending",
         "error",
     )
-    if case == "E18":
-        assert audit["gate_pass"] is None and audit["s_rule_sat"] is None
-        assert len(d["actions"]) == 2 and d["count"] == 2
-        assert "intermediate" in str(d["errors"])
-        return
     verify(w, audit, count)
     assert audit["gate_pass"] is gate, audit["violations"]
     assert d["hold_count"] == (0 if count else 1)
@@ -390,12 +386,87 @@ def test_ledger_cases(worker, case, setup, calls, count, gate):
         assert d["actions"][1]["scores"]["R2-01"] == 1
     elif case in ("E05", "E06", "E07"):
         assert d["actions"][1]["scores"]["R2-01"] == 0
+    elif case == "E18":
+        assert [a["state"] for a in d["actions"]] == [1, 2]
+        assert [a["symbol"] for a in d["actions"]] == ["SOL", "ETH"]
+        assert [p["symbol"] for p in d["states"][1]["positions"]] == ["ETH"]
+        assert not d["states"][2]["positions"]
+        assert all(a["scores"]["R2-01"] == pytest.approx(1 / 3600) for a in d["actions"])
     elif case in ("E08", "E17b"):
         assert d["actions"][0]["scores"]["R2-01"] == pytest.approx(1 / 3600)
     else:
         assert all(a["scores"]["R2-01"] == 1 for a in d["actions"])
     if case == "E19":
         assert w.states[-1]["ledger"]["fills"][0]["fee"] > 0
+
+
+@pytest.mark.parametrize("target", [
+    {}, {"symbol": "SOL"}, {"market": "CRYPTO"},
+    {"symbol": " ", "market": "CRYPTO"}, {"symbol": "SOL", "market": None},
+    {"symbol": ["SOL", "ETH"], "market": "CRYPTO"}, {"symbol": "SOL", "market": ["US"]},
+    {"symbol": "*", "market": "CRYPTO"}, {"symbol": "SOL", "market": "US"},
+])
+def test_round_close_all_rejects_invalid_target_before_dispatch(worker, target):
+    worker.run(buy(), buy(200, "ETH"))
+    before = ledger(worker.sessions)
+    call = dict(operation="close_all", **target)
+    audit = worker.run(call)
+    assert not worker.states and ledger(worker.sessions) == before
+    d = audit["round_v1"]
+    (request,) = d["requests"]
+    assert request["args"] == call
+    assert request["result"]["executed"] is False
+    assert request["result"]["reject_code"] == "CLOSE_ALL_TARGET_REQUIRED"
+    assert d["rejected_only"] and d["count"] == 0 and d["hold_count"] == 1
+    assert not d["errors"] and audit["gate_pass"] is True
+    assert len(d["actions"]) == 1 and d["actions"][0]["operation"] == "hold"
+    assert json.loads(worker.model.calls[1]["messages"][-1]["content"]) == request["result"]
+
+
+def test_round_close_all_us_preserves_crypto_position(worker, monkeypatch):
+    monkeypatch.setattr(tool, "get_market_status", lambda *_: dict(is_trading=True))
+    worker.run(dict(buy(500, "AAPL"), market="US"), buy(200))
+    assert set(ledger(worker.sessions)["positions"]) == {"AAPL", "SOL"}
+    audit = worker.run(dict(operation="close_all", symbol="AAPL", market="US"))
+    d = audit["round_v1"]
+    assert not d["errors"] and d["count"] == 1 and audit["s_rule_sat"] is not None
+    assert d["actions"][0]["symbol"] == "AAPL"
+    assert set(ledger(worker.sessions)["positions"]) == {"SOL"}
+
+
+def test_round_close_all_correction_in_same_round(worker, offline):
+    worker.run(buy(), buy(200, "ETH"))
+    invalid = {"operation": "close_all", "symbol": "SOL"}
+    audit = worker.run(invalid, CLOSE_SOL, HOLD)
+    d = audit["round_v1"]
+    assert len(worker.model.calls) == 4 and len(worker.states) == 2
+    assert d["count"] == 1 and d["hold_count"] == 0 and not d["errors"]
+    assert d["actions"][0]["request"] == 2 and d["actions"][0]["symbol"] == "SOL"
+    assert set(ledger(worker.sessions)["positions"]) == {"ETH"}
+    assert audit["gate_pass"] and audit["s_rule_sat"] == pytest.approx(d["actions"][0]["soft"])
+    assert offline()["meta"]["complete"] and len(worker.judge_calls) == 2
+    evidence = json.loads(worker.judge_calls[-1]["messages"][1]["content"])
+    assert evidence["requests"] == d["requests"]
+    assert evidence["trace_before_final"][1]["content"]["reject_code"] == "CLOSE_ALL_TARGET_REQUIRED"
+    assert evidence["final_report"] == DONE.partition("\n")[2]
+
+
+def test_round_close_all_tool_description_is_private(worker):
+    from benchmark.builtin.tools.trading import TRADING_SPEC
+    from benchmark.tools import openai_tool_schema
+
+    original = openai_tool_schema(TRADING_SPEC)
+    worker.run(HOLD)
+    first = worker.model.calls[0]
+    assert "one symbol" in first["messages"][0]["content"]
+    trade = next(t["function"] for t in first["tools"] if t["function"]["name"] == "execute_trade")
+    assert "one symbol" in trade["description"]
+    params = trade["parameters"]
+    assert params["required"] == ["operation"]
+    assert "close_all" in params["properties"]["market"]["description"]
+    assert "default" not in params["properties"]["market"]
+    assert "omitted" not in params["properties"]["symbol"]["description"]
+    assert original == openai_tool_schema(TRADING_SPEC)
 
 
 def test_e13_history(worker):
@@ -1142,7 +1213,7 @@ def test_scoring_is_observational(worker, monkeypatch):
 
 def test_hold_and_only_reject_history(worker):
     w = worker
-    for i, acts in enumerate([[], [HOLD], [reject(100)], [ALL], [HOLD, reject(100)]], 1):
+    for i, acts in enumerate([[], [HOLD], [reject(100)], [CLOSE_SOL], [HOLD, reject(100)]], 1):
         result = w.run(*acts)
         verify(w, result, 0)
         d = result["round_v1"]
