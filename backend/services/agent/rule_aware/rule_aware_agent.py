@@ -99,10 +99,19 @@ class RuleAwareAgent(BaseAgent):
                 self.llm_auditor = None
                 self.enable_llm_audit = False
             else:
+                options = {}
+                if rule_scoring_protocol == "round_v1":
+                    from .audit_options import _build_audit_extra_body, _resolve_audit_reasoning_effort
+
+                    options = dict(
+                        extra_body=_build_audit_extra_body(model=audit_model),
+                        reasoning_effort=_resolve_audit_reasoning_effort(model=audit_model),
+                    )
                 audit_llm = LLMClient(
                     model=audit_model,
                     api_key=audit_api_key,
-                    base_url=audit_base_url
+                    base_url=audit_base_url,
+                    **options,
                 )
                 self.llm_auditor = LLMAuditor(
                     audit_llm,

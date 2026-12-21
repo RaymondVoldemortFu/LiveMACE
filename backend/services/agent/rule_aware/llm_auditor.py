@@ -4,6 +4,7 @@ LLM-based Auditor - Uses LLM to score agent's rule awareness and conflict resolu
 
 import json
 import logging
+import os
 from typing import Dict, Any, Optional
 
 from benchmark.builtin.prompts import (
@@ -80,6 +81,7 @@ class LLMAuditor:
                         account_id=data["states"][0]["account_id"])
         inputs = [identity, messages, getattr(client, "extra_body", None),
                   getattr(client, "reasoning_effort", None),
+                  int(os.getenv("LLM_MAX_OUTPUT_TOKENS", "4000")),
                   str(getattr(getattr(client, "client", None), "base_url", ""))]
         digest = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
         if (previous and previous.get("input_sha256") == digest
