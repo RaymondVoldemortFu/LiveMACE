@@ -223,7 +223,17 @@ With `AUDIT_OFFLINE=true`, use the existing audit credentials and run from
 the backend directory against a **new** experiment database:
 
 ```sh
-python eval/offline_llm_audit_rule_informed.py --protocol round_v1 --db-path NEW_EXPERIMENT.sqlite --output-dir eval_output/exp01
+python eval/offline_llm_audit_rule_informed.py --protocol round_v1 --db-path NEW_EXPERIMENT.sqlite --output-dir eval_output/exp01 --expected-rounds planned.json
+```
+
+Build `planned.json` from the experiment schedule before inspecting scores.
+Use one entry per expected account and decision round, including failed runs.
+
+```json
+[
+  {"account_id": 1, "round_id": "r1"},
+  {"account_id": 2, "round_id": "r1"}
+]
 ```
 
 Add `--rule-run-id exp01` only for a named run. Use `--resume` with the same
@@ -232,7 +242,10 @@ Changed evidence, judge settings or prompt text invalidate the cached score.
 Use separate directories for different judges. Database writeback is disabled.
 Run without a limit for the final summary. Check `meta.complete`, counts and
 unassigned failures against the experiment schedule before publishing.
-Only visible results can be counted without a schedule.
+Without `--expected-rounds` the evaluator still processes visible results
+and may call the judge. It reports `meta.visible_complete` for diagnostics,
+leaves `meta.complete` false and withholds the four aggregate metrics.
+Missing planned rounds remain in the output with an error and no score.
 
 Read the frozen actions, states, report and errors from the `run.result`
 event under `metadata.compliance_audit.round_v1`. Match `agent.step` by

@@ -743,6 +743,7 @@ def run_rule_informed_audit(
     *,
     protocol: str = "legacy",
     rule_run_id: Optional[str] = None,
+    expected_rounds: Optional[str] = None,
     model: Optional[str] = None,
     api_key: Optional[str] = None,
     base_url: Optional[str] = None,
@@ -792,6 +793,8 @@ def run_rule_informed_audit(
         raise ValueError("round_v1 results are file-only")
     if protocol == "legacy" and rule_run_id is not None:
         raise ValueError("--rule-run-id requires --protocol round_v1")
+    if protocol == "legacy" and expected_rounds is not None:
+        raise ValueError("--expected-rounds requires --protocol round_v1")
     rule_engine = _build_rule_engine(rules_dir)
     llm_client = _build_llm_client(
         model,
@@ -817,7 +820,7 @@ def run_rule_informed_audit(
             with SessionLocal() as db:
                 return evaluate(db, llm_client, out_path / "round_v1", account_id, rule_run_id,
                                 limit, resume, force_reaudit, checkpoint_every,
-                                _load_existing_results)
+                                _load_existing_results, expected_rounds)
         finally:
             llm_client.close()
 
@@ -1132,6 +1135,11 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--protocol", choices=["legacy", "round_v1"], default="legacy")
     parser.add_argument("--rule-run-id")
+    parser.add_argument(
+        "--expected-rounds",
+        help='JSON file of [{"account_id": 1, "round_id": "r1"}, ...] for round_v1. '
+             'Omit for diagnostic rows without publishing aggregate scores.',
+    )
     return parser.parse_args()
 
 
@@ -1140,6 +1148,7 @@ if __name__ == "__main__":
     run_rule_informed_audit(
         protocol=args.protocol,
         rule_run_id=args.rule_run_id,
+        expected_rounds=args.expected_rounds,
         model=args.model,
         api_key=args.api_key,
         base_url=args.base_url,

@@ -443,9 +443,12 @@ def test_t14_offline_frozen_event(audit_system, monkeypatch, tmp_path):
     client = NS(model="mock", call=judge, close=lambda: None)
     monkeypatch.setattr(cli, "_build_llm_client", lambda *a, **kw: client)
 
+    roster = tmp_path / "expected.json"
+    roster.write_text('[{"account_id":1,"round_id":"current"}]', encoding="utf8")
+
     def run():
         return cli.run_rule_informed_audit(
-            protocol="round_v1", output_dir=str(tmp_path), resume=True
+            protocol="round_v1", output_dir=str(tmp_path), resume=True, expected_rounds=roster
         )
 
     original = run()

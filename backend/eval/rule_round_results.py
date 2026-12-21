@@ -1,6 +1,7 @@
 """File-only round_v1 reader for the Rule-Informed CLI."""
 
 import json
+from pathlib import Path
 from statistics import mean
 
 from database.models import RuleEvaluationResult, RuntimeEvent
@@ -28,7 +29,31 @@ def summary(rows):
     return result
 
 
-def evaluate(db, client, directory, account_id, run_id, limit, resume, force, every, load):
+def _expected_keys(path, account_id):
+    if path is None:
+        return None
+    items = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    if not isinstance(items, list):
+        raise ValueError("Expected a list of account_id and round_id pairs")
+    keys = set()
+    for item in items:
+        if (not isinstance(item, dict) or type(item.get("account_id")) is not int
+                or item["account_id"] <= 0 or not isinstance(item.get("round_id"), str)
+                or not item["round_id"].strip()):
+            raise ValueError("Invalid expected account_id or round_id")
+        key = (item["account_id"], item["round_id"])
+        if key in keys:
+            raise ValueError(f"Duplicate expected round {key}")
+        keys.add(key)
+    keys = {key for key in keys if account_id is None or key[0] == account_id}
+    if not keys:
+        raise ValueError("No expected rounds for the requested scope")
+    return keys
+
+
+def evaluate(db, client, directory, account_id, run_id, limit, resume, force, every, load,
+             expected_rounds=None):
+    expected = _expected_keys(expected_rounds, account_id)
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "results.json"
     identity = dict(protocol="round_v1", run_id=run_id, judge=client.model, account_id=account_id)
@@ -38,10 +63,13 @@ def evaluate(db, client, directory, account_id, run_id, limit, resume, force, ev
     cache = {(r["account_id"], r["round_id"]): r.get("judge_result") for r in saved}
     judge = LLMAuditor(client)
     rounds = {}
-    failed = {}
+    failed = set()
+    configured = {}
+    other_traces = set()
+    summaries = set()
     conflicts = set()
     events = db.query(RuntimeEvent).filter(
-        RuntimeEvent.event_type.in_(("run.result", "run.failed"))
+        RuntimeEvent.event_type.in_(("run.configured", "run.result", "run.failed"))
     )
     records = db.query(RuleEvaluationResult)
     if account_id is not None:
@@ -50,9 +78,19 @@ def evaluate(db, client, directory, account_id, run_id, limit, resume, force, ev
     for event in events.order_by(RuntimeEvent.created_at, RuntimeEvent.sequence).yield_per(25):
         key = (event.account_id, event.decision_round_id)
         if event.event_type == "run.failed":
-            failed[key] = event.trace_id
+            failed.add((key, event.trace_id))
             continue
-        metadata = json.loads(event.payload).get("metadata", {})
+        payload = json.loads(event.payload)
+        if event.event_type == "run.configured":
+            settings = payload.get("agent_config", {})
+            if (payload.get("agent_id") == "core.rule-aware"
+                    and settings.get("rule_scoring_protocol") == "round_v1"
+                    and settings.get("rule_run_id") == run_id):
+                configured[key] = event.trace_id
+            else:
+                other_traces.add(event.trace_id)
+            continue
+        metadata = payload.get("metadata", {})
         audit = metadata.get("compliance_audit") or {}
         if audit.get("protocol") == "round_v1" and audit["round_v1"]["run_id"] == run_id:
             data = audit["round_v1"]
@@ -89,17 +127,21 @@ def evaluate(db, client, directory, account_id, run_id, limit, resume, force, ev
             and marker.get("protocol") == "round_v1"
             and marker.get("run_id") == run_id
         ):
-            rounds.setdefault(
-                (record.account_id, marker["round_id"]), (record.trace_id, None, None)
-            )
+            key = (record.account_id, marker["round_id"])
+            summaries.add((key, record.trace_id))
+            rounds.setdefault(key, (record.trace_id, None, None))
+    for key, trace in configured.items():
+        rounds.setdefault(key, (trace, None, None))
+    visible = set(rounds)
+    for key in sorted((expected or set()) - visible):
+        rounds[key] = (None, None, None)
     accounts = {key[0] for key in rounds}
-    if account_id is not None:
-        accounts.add(account_id)
-    # Failed events have no protocol/run ID. Report them separately, never assign a score.
+    # Without a matching configuration or result, a failure cannot be assigned
+    # to an experiment. Keep the missing planned row separate from that event.
     unknown = [
-        dict(account_id=k[0], round_id=k[1], trace_id=v)
-        for k, v in failed.items()
-        if k[0] in accounts and k not in rounds
+        dict(account_id=k[0], round_id=k[1], trace_id=trace)
+        for k, trace in sorted(failed)
+        if trace not in other_traces and k not in visible and (expected is None or k in expected)
     ]
     rows = []
     remaining = {(r["account_id"], r["round_id"]): r for r in saved}
@@ -108,8 +150,9 @@ def evaluate(db, client, directory, account_id, run_id, limit, resume, force, ev
     output = {
         "meta": dict(
             identity,
-            expected_visible=len(rounds),
-            scope="visible events",
+            expected_visible=len(visible),
+            expected_rounds=len(expected) if expected is not None else None,
+            scope="expected rounds" if expected is not None else "visible events",
             unassigned_failures=unknown,
         ),
         "results": rows,
@@ -145,6 +188,12 @@ def evaluate(db, client, directory, account_id, run_id, limit, resume, force, ev
             row.update(gate_pass=audit["gate_pass"], soft=r2["average_score"], s_rule_sat=score)
             if key in conflicts:
                 raise ValueError("conflicting same-round execution or report")
+            if (key, trace_id) in failed:
+                raise ValueError("run.result and run.failed on the same trace")
+            if (key, trace_id) not in summaries:
+                raise ValueError("missing rule summary for run.result")
+            if expected is not None and key not in expected:
+                raise ValueError("unexpected account or round")
             if data["audit_status"] != "missing_report":
                 if not trace_id:
                     raise ValueError("missing trace_id")
@@ -169,12 +218,9 @@ def evaluate(db, client, directory, account_id, run_id, limit, resume, force, ev
             row["error"] = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
         if every > 0 and len(rows) % every == 0:
             checkpoint()
-    complete = (
-        bool(rows)
-        and not unknown
-        and len(rows) == len(rounds)
-        and all("error" not in row for row in rows)
-    )
+    processed = {(r["account_id"], r["round_id"]) for r in rows if "error" not in r}
+    output["meta"]["visible_complete"] = bool(visible) and processed == visible
+    complete = output["meta"]["visible_complete"] and not unknown and visible == expected
     output["meta"]["complete"] = complete
     output["summary"] = (
         {aid: summary([r for r in rows if r["account_id"] == aid]) for aid in accounts}
