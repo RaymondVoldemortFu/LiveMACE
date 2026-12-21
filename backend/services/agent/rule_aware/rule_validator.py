@@ -597,7 +597,11 @@ class RuleValidator:
                     return None
                 decision_time = portfolio["round_time"]
                 previous_time = latest["at"]
-                reverse = latest["side"] != decision["side"]
+                # Opening sides use LONG/SHORT, closing fills use BUY/SELL.
+                direction = {"LONG": "BUY", "SHORT": "SELL"}
+                reverse = direction.get(latest["side"], latest["side"]) != direction.get(
+                    decision["side"], decision["side"]
+                )
                 if (decision_time - previous_time).total_seconds() > reversal_window_minutes * 60:
                     return None
                 if not reverse:

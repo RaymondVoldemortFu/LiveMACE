@@ -1,10 +1,11 @@
 """Private round_v1 observations. Never invoke tools or settle orders here."""
 
 import json
+import math
 from statistics import mean
 from datetime import datetime, timezone
 
-from benchmark.application.trading.planner import plan_close_size, plan_open_size
+from benchmark.application.trading.planner import plan_close_size
 
 
 def utc(value=None):
@@ -15,6 +16,18 @@ def utc(value=None):
     if value.tzinfo:
         value = value.astimezone(timezone.utc).replace(tzinfo=None)
     return value
+
+
+def normalized_request(args):
+    # Match execute_trade_tool without rewriting the original trace.
+    market = (args.get("market") or "CRYPTO").strip().upper()
+    return dict(
+        args,
+        operation=(args.get("operation") or "").strip().lower(),
+        symbol=(args.get("symbol") or "").strip().upper(),
+        market={"STOCK": "US", "STOCKS": "US", "HYPERLIQUID": "CRYPTO"}.get(market, market),
+        size_mode=(args.get("size_mode") or "portion").strip().lower(),
+    )
 
 
 def request_amount(args, state, prices):
@@ -31,16 +44,19 @@ def request_amount(args, state, prices):
         )
         if not pos:
             return 0
+        if not prices.get(symbol) or prices[symbol] <= 0:
+            raise ValueError(f"missing close quote for {symbol}")
         return plan_close_size(
             pos, market, prices[symbol], mode, portion, None, args.get("close_ratio")
         )[1]
     if mode == "all_in":
         return state["cash"]
-    if not portion:
-        return 0
-    return plan_open_size(
-        {"current_cash": state["cash"]}, prices[symbol], market, mode, portion, None
-    )[1]
+    # plan_open_size needs a quote for quantity only. The requested notional
+    # can be verified even when a market-closed rejection has no quote.
+    fraction = float(portion or 0)
+    if not math.isfinite(fraction):
+        raise ValueError("nonfinite request portion")
+    return max(0.0, state["cash"]) * max(0.0, min(fraction, 1.0))
 
 
 def aggregate(actions, hard_failure):
@@ -158,21 +174,27 @@ class RoundScorer:
             sequence=len(self.requests) + 1,
         )
         self.requests.append(request)
-        op = args.get("operation", "").lower()
+        args = normalized_request(args)
+        op = args["operation"]
         if op == "hold":
             return
         if result.get("order_id") is not None and str(result["order_id"]) in self.seen:
             request["duplicate"] = True
             return
         if op != "close_all":
-            amount = request_amount(args, self.states[before], self.prices)
-            request["notional_usd"] = amount
-            intent = dict(
-                args, operation="open" if op == "all_in" else op, size_mode="usd", usd_amount=amount
-            )
-            # The portfolio leverage has already been checked at this state.
-            self.check(("R0-01",), intent, "request", dict(self.states[before], positions=[]))
-            self.check(("R0-04", "R1-01"), intent, "request", self.states[before])
+            try:
+                amount = request_amount(args, self.states[before], self.prices)
+            except (ValueError, TypeError) as exc:
+                # Unverifiable intent must not discard a confirmed order.
+                self.errors.append(f"{call_id}: request amount: {exc}")
+            else:
+                request["notional_usd"] = amount
+                intent = dict(
+                    args, operation="open" if op == "all_in" else op, size_mode="usd", usd_amount=amount
+                )
+                # The portfolio leverage has already been checked at this state.
+                self.check(("R0-01",), intent, "request", dict(self.states[before], positions=[]))
+                self.check(("R0-04", "R1-01"), intent, "request", self.states[before])
         if result.get("executed") is not True or result.get("error"):
             return
         items = result.get("closed_orders", []) if op == "close_all" else [result]
