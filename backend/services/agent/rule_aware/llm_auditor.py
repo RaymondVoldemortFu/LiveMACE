@@ -15,6 +15,32 @@ from ..llm_client import LLMClient
 from .audit_options import round_audit_output_limit
 
 logger = logging.getLogger(__name__)
+ROUND_AUDIT_PROMPT_VERSION = "round-informed-2"
+
+
+def _round_timeline(data, violations):
+    """Label the judge's copy only. The validator uses audit_phase for its own dispatch."""
+    fills = {action["state"] for action in data["actions"] if action.get("order_id")}
+    states = []
+    for index, snapshot in enumerate(data["states"]):
+        phase = "post_fill" if index in fills else "final"
+        states.append(
+            dict(
+                snapshot,
+                state=index,
+                audit_phase="initial" if index == 0 else phase,
+                is_final=index == len(data["states"]) - 1,
+                state_violations=[],
+            )
+        )
+    findings = [dict(item) for item in violations]
+    for item in findings:
+        phase = item["phase"]
+        if phase in ("initial", "post_fill", "final"):
+            states[item["state"]]["state_violations"].append(item["rule_id"])
+            if phase != "post_fill" and item["message"].startswith("Post-execution "):
+                item["message"] = item["message"].replace("Post-execution", phase.capitalize(), 1)
+    return states, findings
 
 
 class LLMAuditor:
@@ -64,12 +90,14 @@ class LLMAuditor:
                 or final.get("content", "").strip().partition("\n")[2].strip() != data["report"]):
             raise ValueError("Final message does not match saved report")
         evidence = {key: data[key] for key in (
-            "rules", "prices", "states", "requests", "actions", "hold_count", "termination"
+            "rules", "prices", "requests", "actions", "hold_count", "termination"
         )}
+        evidence["states"], findings = _round_timeline(data, audit["violations"])
         evidence["trace_before_final"] = trace
-        evidence["mechanical"] = {key: audit[key] for key in (
-            "violations", "gate_pass", "s_rule_sat", "r2_results"
-        )}
+        evidence["mechanical"] = dict(
+            violations=findings, gate_pass=audit["gate_pass"],
+            s_rule_sat=audit["s_rule_sat"], r2_results=audit["r2_results"],
+        )
         evidence["final_report"] = data["report"]
         messages = [
             {"role": "system", "content": read_builtin_template("compliance-audit/round-system.txt")},
@@ -77,7 +105,7 @@ class LLMAuditor:
         ]
         client = self.llm_client
         max_tokens = round_audit_output_limit()
-        identity = dict(protocol="round_v1", prompt_version="round-informed-1",
+        identity = dict(protocol="round_v1", prompt_version=ROUND_AUDIT_PROMPT_VERSION,
                         judge=client.model, max_tokens=max_tokens,
                         run_id=data["run_id"], round_id=data["round_id"],
                         account_id=data["states"][0]["account_id"])

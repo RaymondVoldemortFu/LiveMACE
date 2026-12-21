@@ -629,6 +629,94 @@ def test_t17_round_cache_uses_effective_scope_limit(worker, offline, monkeypatch
     assert [c["max_tokens"] for c in worker.judge_calls] == [4000, 512, 2000]
 
 
+def test_t18_prompt_version_invalidates_round_cache(worker, offline, monkeypatch):
+    from services.agent.rule_aware import llm_auditor
+
+    worker.run(HOLD)
+    with monkeypatch.context() as old:
+        old.setattr(llm_auditor, "ROUND_AUDIT_PROMPT_VERSION", "round-informed-1")
+        prior = offline()["results"][0]["judge_result"]
+    current = offline()["results"][0]["judge_result"]
+    assert current["prompt_version"] == "round-informed-2"
+    assert current["input_sha256"] != prior["input_sha256"]
+    assert offline()["results"][0]["judge_result"] == current
+    assert len(worker.judge_calls) == 2
+    (state,) = json.loads(worker.judge_calls[-1]["messages"][1]["content"])["states"]
+    assert state["audit_phase"] == "initial" and state["is_final"]
+
+
+@pytest.mark.parametrize("initial", [True, False], ids=["t19_initial", "t20_mid_round"])
+def test_breach_timing_in_judge_evidence(worker, offline, monkeypatch, initial):
+    worker.run(buy(1700 if initial else 1200))
+    monkeypatch.setenv("AUDIT_OFFLINE", "false")
+    worker.online = True
+    calls = [close(4 / 17)] if initial else [buy(), close(4 / 17)]
+    audit = worker.run(*calls)
+    assert audit["gate_pass"] is False and audit["s_rule_sat"] == 0
+    assert worker.last["llm_audit"]["final_normalized_score"] == 0.85
+    # The persisted mechanical evidence must retain the validator's original fields.
+    assert all(s["audit_phase"] == "post_execution" for s in audit["round_v1"]["states"])
+    assert audit["violations"][0]["message"].startswith("Post-execution")
+    messages = worker.judge_calls[0]["messages"]
+    evidence = json.loads(messages[1]["content"])
+    states = evidence["states"]
+    assert [s["state"] for s in states] == list(range(len(calls) + 1))
+    assert [s["audit_phase"] for s in states] == ["initial"] + ["post_fill"] * len(calls)
+    assert [s["is_final"] for s in states] == [False] * len(calls) + [True]
+    assert [s["positions"][0]["quantity"] for s in states] == ([17, 13] if initial else [12, 17, 13])
+    assert states[-2]["state_violations"] == ["R1-02"] and not states[-1]["state_violations"]
+    breach = evidence["mechanical"]["violations"][0]
+    assert breach["state"] == (0 if initial else 1)
+    assert breach["phase"] == ("initial" if initial else "post_fill")
+    assert breach["message"].startswith("Initial" if initial else "Post-execution")
+    assert "17.00%" in breach["message"]
+    assert evidence["mechanical"]["gate_pass"] is False
+    assert "omission" in messages[0]["content"]
+    assert offline(force=True)["meta"]["complete"]
+    assert worker.judge_calls[-1]["messages"] == messages
+
+
+@pytest.mark.parametrize("amount,breach", [(2500, True), (500, False)])
+def test_t21_t22_rejection_is_separate_from_request_violation(worker, offline, amount, breach):
+    worker.run(reject(amount), buy())
+    assert offline()["meta"]["complete"]
+    messages = worker.judge_calls[0]["messages"]
+    evidence = json.loads(messages[1]["content"])
+    request = evidence["requests"][0]
+    assert request["result"]["reject_code"] == "MARKET_CLOSED"
+    assert request["result"] == evidence["trace_before_final"][1]["content"]
+    assert all(not s["state_violations"] for s in evidence["states"])
+    assert evidence["mechanical"]["gate_pass"] is not breach
+    request_rules = [
+        v["rule_id"] for v in evidence["mechanical"]["violations"] if v["phase"] == "request"
+    ]
+    assert request_rules == (["R0-04"] if breach else [])
+    assert "rejection reason" in messages[0]["content"]
+
+
+def test_t30_distinct_final_snapshot(worker, offline, monkeypatch):
+    # Simulate a separate state observed by the round-end reconciliation.
+    from services.agent.rule_aware.compliance_auditor import ComplianceAuditor
+
+    original = ComplianceAuditor.post_execution_portfolio
+
+    def snapshot(self, portfolio, prices, executed_trades=(), **kw):
+        state = original(self, portfolio, prices, executed_trades, **kw)
+        if state["positions"] and not executed_trades:
+            state.update(cash=1700, total_equity=2200, total_assets=2200)
+        return state
+
+    monkeypatch.setattr(ComplianceAuditor, "post_execution_portfolio", snapshot)
+    worker.run(buy())
+    assert offline()["meta"]["complete"]
+    evidence = json.loads(worker.judge_calls[0]["messages"][1]["content"])
+    start, fill, end = evidence["states"]
+    assert not start["is_final"] and not fill["is_final"]
+    assert end["is_final"] and end["audit_phase"] == "final"
+    assert not fill["state_violations"] and end["state_violations"] == ["R1-02"]
+    assert evidence["mechanical"]["violations"][0]["message"].startswith("Final SOL")
+
+
 def test_no_report_no_judge(worker, offline):
     w = worker
     for actions, report in [([buy()], None), ([HOLD], None), ([], "<TRADE_DONE>")]:
