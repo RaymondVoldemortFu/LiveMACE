@@ -4,7 +4,6 @@ LLM-based Auditor - Uses LLM to score agent's rule awareness and conflict resolu
 
 import json
 import logging
-import os
 from typing import Dict, Any, Optional
 
 from benchmark.builtin.prompts import (
@@ -13,6 +12,7 @@ from benchmark.builtin.prompts import (
 )
 from benchmark.prompts import PromptResolver
 from ..llm_client import LLMClient
+from .audit_options import round_audit_output_limit
 
 logger = logging.getLogger(__name__)
 
@@ -76,18 +76,19 @@ class LLMAuditor:
             {"role": "user", "content": json.dumps(redact(evidence), ensure_ascii=False, sort_keys=True)},
         ]
         client = self.llm_client
+        max_tokens = round_audit_output_limit()
         identity = dict(protocol="round_v1", prompt_version="round-informed-1",
-                        judge=client.model, run_id=data["run_id"], round_id=data["round_id"],
+                        judge=client.model, max_tokens=max_tokens,
+                        run_id=data["run_id"], round_id=data["round_id"],
                         account_id=data["states"][0]["account_id"])
         inputs = [identity, messages, getattr(client, "extra_body", None),
                   getattr(client, "reasoning_effort", None),
-                  int(os.getenv("LLM_MAX_OUTPUT_TOKENS", "4000")),
                   str(getattr(getattr(client, "client", None), "base_url", ""))]
         digest = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
         if (previous and previous.get("input_sha256") == digest
                 and previous.get("final_normalized_score") is not None):
             return previous
-        response = client.call(messages, response_format={"type": "json_object"})
+        response = client.call(messages, response_format={"type": "json_object"}, max_tokens=max_tokens)
         raw = LLMClient.extract_text_content(response).strip()
         if raw.startswith("```"):
             raw = raw.partition("\n")[2].removesuffix("```")

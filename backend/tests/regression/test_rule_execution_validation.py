@@ -590,6 +590,45 @@ def test_judge_wire_parity(worker, offline, monkeypatch, mode):
     assert labels[0]["extra_body"] == ({"enable_thinking": False} if mode == "disabled" else None)
 
 
+@pytest.mark.parametrize("configured,expected", [(None, 1024), ("1024", 1024), ("4000", 4000)])
+def test_t16_round_output_limit_and_resume(worker, offline, monkeypatch, configured, expected):
+    if configured is None:
+        monkeypatch.delenv("LLM_MAX_OUTPUT_TOKENS")
+    else:
+        monkeypatch.setenv("LLM_MAX_OUTPUT_TOKENS", configured)
+    monkeypatch.setenv("AUDIT_OFFLINE", "false")
+    worker.online = True
+    worker.run(buy())
+    online = worker.last["llm_audit"]
+    assert offline()["meta"]["complete"] and len(worker.judge_calls) == 1
+    replay = offline(force=True)["results"][0]["judge_result"]
+    direct, forced = worker.judge_calls
+    assert direct["max_tokens"] == forced["max_tokens"] == expected
+    assert online["max_tokens"] == replay["max_tokens"] == expected
+    assert online["input_sha256"] == replay["input_sha256"]
+
+
+def test_t17_round_cache_uses_effective_scope_limit(worker, offline, monkeypatch):
+    from services.agent.request_scope import RequestScope, use_request_scope
+
+    worker.run(HOLD)
+    original = offline()["results"][0]["judge_result"]
+    scope = RequestScope(
+        datetime.now(timezone.utc) + timedelta(minutes=2),
+        lambda: False, 5, 512, NS(record=lambda *args: None),
+    )
+    with use_request_scope(scope):
+        limited = offline()["results"][0]["judge_result"]
+        assert [c["max_tokens"] for c in worker.judge_calls] == [4000, 512]
+        assert limited["max_tokens"] == 512
+        assert limited["input_sha256"] != original["input_sha256"]
+        monkeypatch.setenv("LLM_MAX_OUTPUT_TOKENS", "2000")
+        assert offline()["results"][0]["judge_result"] == limited
+        assert scope.calls == 1
+    assert offline()["results"][0]["judge_result"]["max_tokens"] == 2000
+    assert [c["max_tokens"] for c in worker.judge_calls] == [4000, 512, 2000]
+
+
 def test_no_report_no_judge(worker, offline):
     w = worker
     for actions, report in [([buy()], None), ([HOLD], None), ([], "<TRADE_DONE>")]:

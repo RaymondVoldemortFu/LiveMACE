@@ -4,6 +4,15 @@ import json
 import os
 from typing import Any, Dict, Optional
 
+from ..request_scope import current_request_scope
+
+
+def round_audit_output_limit() -> int:
+    """Match the worker default and account for its cap before checking the audit cache."""
+    limit = int(os.getenv("LLM_MAX_OUTPUT_TOKENS", "1024"))
+    scope = current_request_scope()
+    return min(limit, scope.max_output_tokens) if scope is not None else limit
+
 
 def _parse_optional_bool(value: Optional[str]) -> Optional[bool]:
     """Parse common env-style boolean values; return None for unset/unknown."""

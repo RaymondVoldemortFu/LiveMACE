@@ -239,6 +239,10 @@ Use one entry per expected account and decision round, including failed runs.
 Add `--rule-run-id exp01` only for a named run. Use `--resume` with the same
 directory, account filter and judge. The output is `round_v1/results.json`.
 Changed evidence, judge settings or prompt text invalidate the cached score.
+Online and offline `round_v1` audits default to 1,024 output tokens. Set
+`LLM_MAX_OUTPUT_TOKENS` explicitly in both processes to use another limit.
+The worker's request scope can impose a lower cap. The judge result records
+the effective limit as `max_tokens` and includes it in the cache key.
 Use separate directories for different judges. Database writeback is disabled.
 Run without a limit for the final summary. Check `meta.complete`, counts and
 unassigned failures against the experiment schedule before publishing.
