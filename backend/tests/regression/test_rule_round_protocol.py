@@ -9,6 +9,26 @@ from services.agent.rule_aware.round_scoring import RoundScorer
 from test_rule_audit import audit_system as audit_system, trade, run_audit
 
 
+@pytest.mark.parametrize("settings,valid", [
+    ({}, True),
+    ({"rule_scoring_protocol": "legacy"}, True),
+    ({"rule_scoring_protocol": "round_v1"}, True),
+    ({"rule_scoring_protocol": "round_v1", "rule_run_id": "A"}, True),
+    ({"rule_scoring_protocol": "unknown"}, False),
+    ({"rule_run_id": ""}, False),
+    ({"unexpected": True}, False),
+])
+def test_catalog_rule_config(settings, valid):
+    from benchmark.accounts.config import AccountExtensionConfig
+    from benchmark.application.decisions.runner import get_extension_runtime
+
+    config = AccountExtensionConfig(
+        "core.rule-aware", settings, prompt_profile_id="core.rule-aware.default"
+    )
+    report = get_extension_runtime().catalog.validate_account_config(config.to_dict())
+    assert report.valid is valid
+
+
 def test_t01_legacy(audit_system):
     agent, _ = audit_system
     assert RULE_AWARE_CONFIG_SCHEMA["properties"]["rule_scoring_protocol"]["enum"] == [

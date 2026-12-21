@@ -8,6 +8,8 @@
     "account_id": {"type": ["integer", "null"], "minimum": 1, "default": null},
     "agent_name": {"type": ["string", "null"], "default": null},
     "rule_docs_path": {"type": ["string", "null"], "default": null},
+    "rule_scoring_protocol": {"type": "string", "enum": ["legacy", "round_v1"]},
+    "rule_run_id": {"type": "string", "minLength": 1},
     "enable_llm_audit": {"type": "boolean", "default": false}
   }
 }
