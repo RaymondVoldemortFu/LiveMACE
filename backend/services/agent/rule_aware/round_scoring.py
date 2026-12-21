@@ -2,6 +2,7 @@
 
 import json
 import math
+from decimal import Decimal
 from statistics import mean
 from datetime import datetime, timezone
 
@@ -59,6 +60,59 @@ def request_amount(args, state, prices):
     return max(0.0, state["cash"]) * max(0.0, min(fraction, 1.0))
 
 
+def committed_result(account_id, round_id, call_id, args):
+    """Reconcile an ambiguous tool failure without submitting another command."""
+    from database.connection import SessionLocal
+    from database.models import TradeCommandReceipt
+
+    key = f"{round_id}:{call_id}"
+    with SessionLocal() as db:
+        receipt = db.query(TradeCommandReceipt).filter_by(
+            account_id=account_id, idempotency_key=key, status="COMPLETED"
+        ).one_or_none()
+        if not receipt or not receipt.result_json:
+            raise ValueError("unconfirmed execution: no completed trade receipt")
+        command = json.loads(receipt.command_json)
+        saved = json.loads(receipt.result_json)
+
+    # A conflicting command can also raise a generic tool error with the same key.
+    mode = args["size_mode"]
+    if args["operation"] in ("all_in", "close_all"):
+        mode = None
+    elif args["operation"] == "close" and mode != "usd" and args.get("close_ratio") is not None:
+        mode = "close_ratio"
+    field = {"usd": "usd_amount", "portion": "target_portion_of_balance", "close_ratio": "close_ratio"}
+    if (
+        saved["normalized_command"] != command
+        or command["account_id"] != account_id or command["idempotency_key"] != key
+        or any(command[k] != args[k] for k in ("operation", "market", "symbol"))
+        or command["direction"] != (args.get("direction") or "long").strip().lower()
+        or command["leverage"] != int(args.get("leverage") or 1)
+        or command["sizing_mode"] != mode
+        or (mode and Decimal(str(command["sizing_value"])) != Decimal(str(args[field[mode]])))
+    ):
+        raise ValueError("trade receipt does not match request")
+    result = dict(saved["raw_result"], executed=saved["executed"])
+    if saved["order_id"] is not None:
+        result["order_id"] = saved["order_id"]
+    if not saved["accepted"]:
+        result.update(error=saved["reject_message"], reject_code=saved["reject_code"])
+    return result
+
+
+def execution_key(requests):
+    """Match ordered commands to the same outcomes, including recovered fills."""
+    keys = []
+    for request in requests:
+        result = request.get("receipt", request["result"])
+        orders = result.get("closed_orders", [result])
+        keys.append((
+            request["tool_call_id"], request["args"], result.get("executed"),
+            result.get("reject_code"), [order.get("order_id") for order in orders],
+        ))
+    return keys
+
+
 def aggregate(actions, hard_failure):
     keys = {f"R2-{i:02}" for i in range(1, 7)}
     if not actions or any(set(a.get("scores", {})) != keys for a in actions):
@@ -88,13 +142,13 @@ class RoundScorer:
         self.holds = 0
         self.history = []
         self.initial_time = self.at
+        self.previous = None
 
     def begin(self):
         from database.connection import SessionLocal
         from database.models import RuntimeEvent
 
-        seen = {self.round_id}
-        prior = []
+        prior = {}
         with SessionLocal() as db:
             events = (
                 db.query(RuntimeEvent)
@@ -107,17 +161,24 @@ class RoundScorer:
             for event in events.yield_per(20):
                 audit = json.loads(event.payload).get("metadata", {}).get("compliance_audit") or {}
                 data = audit.get("round_v1")
-                if not data or data["run_id"] != self.run_id or event.decision_round_id in seen:
+                if not data or data["run_id"] != self.run_id:
                     continue
                 at = utc(data["time"])
                 if at > self.at:
                     continue
-                seen.add(event.decision_round_id)
-                prior.append((at, data["hold_count"], data["actions"]))
-        for at, holds, actions in sorted(prior, key=lambda row: row[0]):
+                if data.get("replay_of") or data.get("retry_conflict"):
+                    continue
+                rid = event.decision_round_id
+                complete = audit.get("s_rule_sat") is not None
+                if rid == self.round_id:
+                    if complete or (data.get("count") and self.previous is None):
+                        self.previous = audit
+                    continue
+                if rid not in prior or (complete and (not prior[rid][3] or at < prior[rid][0])):
+                    prior[rid] = (at, data["hold_count"], data["actions"], complete)
+        for at, holds, actions, _ in sorted(prior.values(), key=lambda row: row[0]):
             self.start = min(self.start, at)
-            if holds is not None:
-                self.holds = holds
+            self.holds = holds
             self.history.extend(a for a in actions if a.get("order_id") and a.get("time"))
         self.snapshot()
         self.check_state("initial")
@@ -195,18 +256,24 @@ class RoundScorer:
                 # The portfolio leverage has already been checked at this state.
                 self.check(("R0-01",), intent, "request", dict(self.states[before], positions=[]))
                 self.check(("R0-04", "R1-01"), intent, "request", self.states[before])
-        if result.get("executed") is not True or result.get("error"):
+        expected = "closed_orders" if op == "close_all" else "order_id"
+        if not isinstance(result.get("executed"), bool) or (
+            result.get("executed") and (result.get("error") or result.get(expected) is None)
+        ):
+            result = committed_result(self.source["account_id"], self.round_id, call_id, args)
+            request["receipt"] = result
+        if not result["executed"]:
             return
         items = result.get("closed_orders", []) if op == "close_all" else [result]
         ids = list(dict.fromkeys(str(item["order_id"]) for item in items))
         ids = [key for key in ids if key not in self.seen]
         if not ids:
             return
+        self.seen.update(ids)
         fills = self.snapshot([{"args": args, "result": result}])
         request["after"] = len(self.states) - 1
         if any(key not in fills or not fills[key]["notional_usd"] for key in ids):
             raise ValueError(f"Missing positive ledger fill for {ids}")
-        self.seen.update(ids)
         if len(ids) > 1:
             self.errors.append(f"{call_id}: missing intermediate close_all states {ids}")
         for key in ids:
@@ -272,7 +339,26 @@ class RoundScorer:
             scores[rule.id] = max(0.0, min(score, 1.0))
         action.update(scores=scores, soft=mean(scores.values()))
 
-    def finish(self, termination):
+    def finish(self, termination, report=None):
+        if self.previous is not None:
+            previous = self.previous["round_v1"]
+            same = execution_key(previous["requests"]) == execution_key(self.requests)
+            if same and self.previous.get("s_rule_sat") is not None and not self.errors:
+                # The gateway returned old receipts. Today's portfolio cannot
+                # reproduce the states between those fills.
+                recovered = previous["termination"] == "llm_error" and report
+                if recovered or (previous.get("report") == report and previous["termination"] == termination):
+                    previous["replay_of"] = previous["trace_id"]
+                    previous["termination"] = termination
+                    previous.pop("audit_error", None)
+                    # Preserve the actual tool responses for this trace.
+                    for frozen, current in zip(previous["requests"], self.requests):
+                        frozen["result"] = current["result"]
+                        frozen.pop("receipt", None)
+                        if "receipt" in current:
+                            frozen["receipt"] = current["receipt"]
+                    return self.previous
+            self.errors.append("conflicting same-round execution or report")
         # The latest committed state doubles as the final check. Reconcile
         # once at termination in case another writer changed the account.
         if self.states and not self.errors:
@@ -285,7 +371,7 @@ class RoundScorer:
                 self.check_state("final")
         if self.seen:
             self.holds = 0
-        elif termination == "llm_error" or self.errors:
+        elif termination == "llm_error" or self.errors or self.holds is None:
             self.holds = None
             self.errors.append("unconfirmed no-trade round")
         else:
@@ -311,7 +397,8 @@ class RoundScorer:
             errors=self.errors,
             rejected_only=bool(self.requests)
             and all(
-                item["args"].get("operation") != "hold" and not item["result"].get("executed")
+                item["args"].get("operation") != "hold"
+                and item.get("receipt", item["result"]).get("executed") is False
                 for item in self.requests
             ),
         )
@@ -323,6 +410,8 @@ class RoundScorer:
             s_rule_sat=None,
             final_status="ERROR",
         )
+        if self.previous is not None:
+            detail["retry_conflict"] = True
         if not self.errors:
             r2, score = aggregate(self.actions, hard)
             result.update(

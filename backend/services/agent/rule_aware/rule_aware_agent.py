@@ -413,7 +413,7 @@ class RuleAwareAgent(BaseAgent):
         if scorer:
             termination = decision["termination_reason"]
             try:
-                audit = scorer.finish(termination)
+                audit = scorer.finish(termination, report)
             except Exception as exc:
                 scorer.errors.append(f"scoring: {type(exc).__name__}: {exc}")
                 audit = scorer.audit(termination)

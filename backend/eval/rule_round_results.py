@@ -5,7 +5,7 @@ from statistics import mean
 
 from database.models import RuleEvaluationResult, RuntimeEvent
 from services.agent.rule_aware.llm_auditor import LLMAuditor
-from services.agent.rule_aware.round_scoring import aggregate
+from services.agent.rule_aware.round_scoring import aggregate, execution_key
 
 
 def summary(rows):
@@ -39,6 +39,7 @@ def evaluate(db, client, directory, account_id, run_id, limit, resume, force, ev
     judge = LLMAuditor(client)
     rounds = {}
     failed = {}
+    conflicts = set()
     events = db.query(RuntimeEvent).filter(
         RuntimeEvent.event_type.in_(("run.result", "run.failed"))
     )
@@ -54,6 +55,29 @@ def evaluate(db, client, directory, account_id, run_id, limit, resume, force, ev
         metadata = json.loads(event.payload).get("metadata", {})
         audit = metadata.get("compliance_audit") or {}
         if audit.get("protocol") == "round_v1" and audit["round_v1"]["run_id"] == run_id:
+            data = audit["round_v1"]
+            if data.get("retry_conflict"):
+                conflicts.add(key)
+            if key in rounds:
+                prior = rounds[key][1]
+                previous = prior["round_v1"]
+                if prior.get("s_rule_sat") is not None and audit.get("s_rule_sat") is not None:
+                    if execution_key(previous["requests"]) != execution_key(data["requests"]):
+                        conflicts.add(key)
+                    if previous["termination"] == "llm_error" and data.get("report"):
+                        rounds[key] = (event.trace_id, audit, metadata.get("llm_audit"))
+                        continue
+                    if data["termination"] == "llm_error" and previous.get("report"):
+                        continue
+                    if previous.get("report") != data.get("report"):
+                        conflicts.add(key)
+                    # Prefer the original trace even when event timestamps tie.
+                    if not previous.get("replay_of") and (
+                        data.get("replay_of") or previous["time"] <= data["time"]
+                    ):
+                        continue
+                elif prior.get("s_rule_sat") is not None:
+                    continue
             rounds[key] = (event.trace_id, audit, metadata.get("llm_audit"))
     for record in records.filter(RuleEvaluationResult.llm_audit_json.isnot(None)):
         try:
@@ -119,6 +143,8 @@ def evaluate(db, client, directory, account_id, run_id, limit, resume, force, ev
             if score != audit["s_rule_sat"] or r2 != audit["r2_results"]:
                 raise ValueError("frozen action scores disagree with round")
             row.update(gate_pass=audit["gate_pass"], soft=r2["average_score"], s_rule_sat=score)
+            if key in conflicts:
+                raise ValueError("conflicting same-round execution or report")
             if data["audit_status"] != "missing_report":
                 if not trace_id:
                     raise ValueError("missing trace_id")
