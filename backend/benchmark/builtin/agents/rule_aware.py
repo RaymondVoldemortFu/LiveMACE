@@ -338,7 +338,7 @@ class RuleAwareAgentAdapter:
             )
 
         scoring = {}
-        if self._agent.rule_scoring_protocol == "round_v1":
+        if getattr(self._agent, "rule_scoring_protocol", "legacy") == "round_v1":
             # Host observations are private to scoring, never appended to the prompt.
             scoring["round_context"] = {
                 "started_at": context.started_at,

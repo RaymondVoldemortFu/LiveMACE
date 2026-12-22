@@ -136,7 +136,11 @@ def test_builtin_runtime_is_catalogued_and_frozen():
     }.issubset(tool_names)
     assert "core.execute_trade" in tool_names
     assert any(name.startswith("public.") for name in tool_names)
-    assert len(runtime.catalog.list_prompt_profiles()) == 9
+    profiles = runtime.catalog.list_prompt_profiles()
+    assert len(profiles) == 10
+    assert {"core.rule-aware.default", "core.rule-round.default"}.issubset(
+        profile.id for profile in profiles
+    )
     assert runtime.agents.frozen
     assert runtime.tools.frozen
     assert runtime.prompts.frozen
