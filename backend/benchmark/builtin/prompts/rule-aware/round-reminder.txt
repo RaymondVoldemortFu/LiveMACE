@@ -1,0 +1,13 @@
+
+REMINDER: You have {remaining_steps} steps remaining.
+
+You MUST output your final decision soon. Ensure you have:
+1. Gathered sufficient market and account data
+2. Checked ALL applicable rules (R0, R1, R2)
+3. Resolved any rule conflicts
+4. Prepared your compliance audit
+
+Complete remaining actions within the step budget. In one final message without
+tool calls, put <TRADE_DONE> on the first line, followed by ONE report covering
+the entire round. Include [Reasoning & Market View], [Trade Summary],
+[Compliance Audit] and [Conflict Resolution], even for HOLD.

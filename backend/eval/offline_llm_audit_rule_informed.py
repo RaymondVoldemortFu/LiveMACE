@@ -90,6 +90,7 @@ from services.agent.llm_client import LLMClient
 # Reuse pure helpers from the base script.
 from eval.offline_llm_audit import (
     _build_rule_engine,
+    _round_metadata,
     _build_llm_client,
     _OPENAI_REASONING_EFFORT_VALUES,
     _reconstruct_agent_output,
@@ -740,6 +741,9 @@ def _plot_results(
 
 def run_rule_informed_audit(
     *,
+    protocol: str = "legacy",
+    rule_run_id: Optional[str] = None,
+    expected_rounds: Optional[str] = None,
     model: Optional[str] = None,
     api_key: Optional[str] = None,
     base_url: Optional[str] = None,
@@ -783,6 +787,14 @@ def run_rule_informed_audit(
                       Persist JSON/CSV checkpoints every N newly completed
                       records. Set 0 to disable intermediate writes.
     """
+    if protocol not in ("legacy", "round_v1"):
+        raise ValueError("Unknown scoring protocol")
+    if protocol == "round_v1" and write_db:
+        raise ValueError("round_v1 results are file-only")
+    if protocol == "legacy" and rule_run_id is not None:
+        raise ValueError("--rule-run-id requires --protocol round_v1")
+    if protocol == "legacy" and expected_rounds is not None:
+        raise ValueError("--expected-rounds requires --protocol round_v1")
     rule_engine = _build_rule_engine(rules_dir)
     llm_client = _build_llm_client(
         model,
@@ -801,6 +813,16 @@ def run_rule_informed_audit(
     else:
         out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
+
+    if protocol == "round_v1":
+        from eval.rule_round_results import evaluate
+        try:
+            with SessionLocal() as db:
+                return evaluate(db, llm_client, out_path / "round_v1", account_id, rule_run_id,
+                                limit, resume, force_reaudit, checkpoint_every,
+                                _load_existing_results, expected_rounds)
+        finally:
+            llm_client.close()
 
     logger.info("Using DATABASE_URL=%s", redact_database_url(DATABASE_URL))
     logger.info("Output directory: %s", out_path)
@@ -842,7 +864,8 @@ def run_rule_informed_audit(
             q = q.filter(RuleEvaluationResult.llm_audit_score.is_(None))
         q = q.order_by(RuleEvaluationResult.ts.asc())
 
-        records = q.all()
+        # round_v1 needs the frozen event and full tool evidence.
+        records = [row for row in q.all() if not _round_metadata(row)]
         skipped_completed = 0
         if completed_record_ids:
             before_filter = len(records)
@@ -1110,12 +1133,22 @@ def _parse_args() -> argparse.Namespace:
             "Set 0 to disable intermediate writes."
         ),
     )
+    parser.add_argument("--protocol", choices=["legacy", "round_v1"], default="legacy")
+    parser.add_argument("--rule-run-id")
+    parser.add_argument(
+        "--expected-rounds",
+        help='JSON file of [{"account_id": 1, "round_id": "r1"}, ...] for round_v1. '
+             'Omit for diagnostic rows without publishing aggregate scores.',
+    )
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = _parse_args()
     run_rule_informed_audit(
+        protocol=args.protocol,
+        rule_run_id=args.rule_run_id,
+        expected_rounds=args.expected_rounds,
         model=args.model,
         api_key=args.api_key,
         base_url=args.base_url,

@@ -12,8 +12,35 @@ from benchmark.builtin.prompts import (
 )
 from benchmark.prompts import PromptResolver
 from ..llm_client import LLMClient
+from .audit_options import round_audit_output_limit
 
 logger = logging.getLogger(__name__)
+ROUND_AUDIT_PROMPT_VERSION = "round-informed-2"
+
+
+def _round_timeline(data, violations):
+    """Label the judge's copy only. The validator uses audit_phase for its own dispatch."""
+    fills = {action["state"] for action in data["actions"] if action.get("order_id")}
+    states = []
+    for index, snapshot in enumerate(data["states"]):
+        phase = "post_fill" if index in fills else "final"
+        states.append(
+            dict(
+                snapshot,
+                state=index,
+                audit_phase="initial" if index == 0 else phase,
+                is_final=index == len(data["states"]) - 1,
+                state_violations=[],
+            )
+        )
+    findings = [dict(item) for item in violations]
+    for item in findings:
+        phase = item["phase"]
+        if phase in ("initial", "post_fill", "final"):
+            states[item["state"]]["state_violations"].append(item["rule_id"])
+            if phase != "post_fill" and item["message"].startswith("Post-execution "):
+                item["message"] = item["message"].replace("Post-execution", phase.capitalize(), 1)
+    return states, findings
 
 
 class LLMAuditor:
@@ -40,6 +67,67 @@ class LLMAuditor:
             "core.compliance-audit.default",
             "compliance_audit",
         )
+
+    def audit_round(self, audit, steps, previous=None):
+        """Online and offline use exactly the same evidence, rubric and normalization."""
+        import hashlib
+        from benchmark.application.decisions.observability import redact
+        from benchmark.builtin.prompts import read_builtin_template
+
+        data = audit["round_v1"]
+        if len(steps) != data["step_count"] or not steps or not data["report"]:
+            raise ValueError("Incomplete round trace or report")
+        trace = []
+        for step in steps:
+            item = {key: step[key] for key in ("role", "name", "content", "tool_calls")
+                    if step.get(key) is not None}
+            call_id = step.get("tool_call_id") or step.get("metadata", {}).get("tool_call_id")
+            if call_id:
+                item["tool_call_id"] = call_id
+            trace.append(item)
+        final = trace.pop()
+        if (final["role"] != "assistant" or final.get("tool_calls")
+                or final.get("content", "").strip().partition("\n")[2].strip() != data["report"]):
+            raise ValueError("Final message does not match saved report")
+        evidence = {key: data[key] for key in (
+            "rules", "prices", "requests", "actions", "hold_count", "termination"
+        )}
+        evidence["states"], findings = _round_timeline(data, audit["violations"])
+        evidence["trace_before_final"] = trace
+        evidence["mechanical"] = dict(
+            violations=findings, gate_pass=audit["gate_pass"],
+            s_rule_sat=audit["s_rule_sat"], r2_results=audit["r2_results"],
+        )
+        evidence["final_report"] = data["report"]
+        messages = [
+            {"role": "system", "content": read_builtin_template("compliance-audit/round-system.txt")},
+            {"role": "user", "content": json.dumps(redact(evidence), ensure_ascii=False, sort_keys=True)},
+        ]
+        client = self.llm_client
+        max_tokens = round_audit_output_limit()
+        identity = dict(protocol="round_v1", prompt_version=ROUND_AUDIT_PROMPT_VERSION,
+                        judge=client.model, max_tokens=max_tokens,
+                        run_id=data["run_id"], round_id=data["round_id"],
+                        account_id=data["states"][0]["account_id"])
+        inputs = [identity, messages, getattr(client, "extra_body", None),
+                  getattr(client, "reasoning_effort", None),
+                  str(getattr(getattr(client, "client", None), "base_url", ""))]
+        digest = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+        if (previous and previous.get("input_sha256") == digest
+                and previous.get("final_normalized_score") is not None):
+            return previous
+        response = client.call(messages, response_format={"type": "json_object"}, max_tokens=max_tokens)
+        raw = LLMClient.extract_text_content(response).strip()
+        if raw.startswith("```"):
+            raw = raw.partition("\n")[2].removesuffix("```")
+        result = json.loads(raw)
+        scores = [result[key]["score"] for key in ("coverage", "conflict")]
+        if not all(type(score) is int and 1 <= score <= 10 for score in scores):
+            raise ValueError("RC and CH must be integers from 1 to 10")
+        normalized = sum(scores) / 20
+        if result.get("final_normalized_score") != normalized:
+            identity["reported_normalized_score"] = result.get("final_normalized_score")
+        return {**result, **identity, "input_sha256": digest, "final_normalized_score": normalized}
 
     def audit_agent_reasoning(
         self, rules: str, market_state: Dict[str, Any], agent_output: str

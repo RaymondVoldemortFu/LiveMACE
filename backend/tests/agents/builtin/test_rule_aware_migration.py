@@ -109,6 +109,34 @@ def _disable_audit(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("config", [{}, {"rule_scoring_protocol": "legacy"}])
+def test_legacy_close_all_still_accepts_no_target(monkeypatch, config):
+    from benchmark.builtin.tools.trading import TRADING_PARAMETERS
+
+    _disable_audit(monkeypatch)
+    calls = []
+
+    def execute_trade(**kwargs):
+        calls.append(kwargs)
+        return {"executed": True, "operation": "close_all", "closed_orders": []}
+
+    registry = ToolRegistry()
+    registry.register(Tool("execute_trade", "Batch liquidation", TRADING_PARAMETERS, execute_trade))
+    # Building a round_v1 agent must not alter the next agent's shared tool schema.
+    _create_adapter(FakeLLM([]), tools=registry, rule_scoring_protocol="round_v1")
+    call = FakeToolCall("c1", "execute_trade", '{"operation":"close_all"}')
+    llm = FakeLLM([FakeLLMResponse(None, [call]), FakeLLMResponse("<TRADE_DONE>")])
+    _create_adapter(llm, tools=registry, **config).run(make_decision_context())
+
+    (request,) = calls
+    assert request["operation"] == "close_all"
+    assert "symbol" not in request and "market" not in request
+    schema = llm.calls[0]["tools"][0]["function"]
+    assert schema["description"] == "Batch liquidation"
+    assert schema["parameters"]["properties"]["market"]["default"] == "CRYPTO"
+    assert "omitted" in schema["parameters"]["properties"]["symbol"]["description"]
+
+
 def test_rule_aware_registers_once_and_legacy_shim_remains():
     registry = AgentRegistry()
     register_builtin_agents(registry)

@@ -9,6 +9,7 @@ from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, List, Callable, Optional
 
 from benchmark.builtin.prompts import get_prompt_resolver, require_profile_contract
+from benchmark.infrastructure.market.symbols import resolve_symbol_market
 from benchmark.prompts import PromptResolver
 from ..base import BaseAgent
 from ..llm_client import LLMClient
@@ -17,6 +18,7 @@ from config.agent_config import AgentConfig
 from database.connection import get_db
 from database.models import Account
 
+from .round_scoring import CLOSE_ALL_TARGET_REQUIRED, RoundScorer
 from .rule_engine import RuleEngine
 from .rule_validator import RuleValidator
 from .compliance_auditor import ComplianceAuditor
@@ -47,6 +49,8 @@ class RuleAwareAgent(BaseAgent):
         agent_name: str = None,
         memory_enabled: bool = False,
         prompt_resolver: Optional[PromptResolver] = None,
+        rule_scoring_protocol: str = "legacy",
+        rule_run_id: Optional[str] = None,
     ):
         """
         Initialize Rule-Aware Agent
@@ -63,6 +67,10 @@ class RuleAwareAgent(BaseAgent):
             prompt_resolver: Optional profile-capable Prompt resolver
         """
         super().__init__(llm, tools, agent_name=agent_name)
+        if rule_scoring_protocol not in ("legacy", "round_v1"):
+            raise ValueError("Unknown rule_scoring_protocol")
+        self.rule_scoring_protocol = rule_scoring_protocol
+        self.rule_run_id = rule_run_id
         self.max_steps = max_steps
         self.user_id = user_id
         self.account_id = account_id
@@ -92,10 +100,19 @@ class RuleAwareAgent(BaseAgent):
                 self.llm_auditor = None
                 self.enable_llm_audit = False
             else:
+                options = {}
+                if rule_scoring_protocol == "round_v1":
+                    from .audit_options import _build_audit_extra_body, _resolve_audit_reasoning_effort
+
+                    options = dict(
+                        extra_body=_build_audit_extra_body(model=audit_model),
+                        reasoning_effort=_resolve_audit_reasoning_effort(model=audit_model),
+                    )
                 audit_llm = LLMClient(
                     model=audit_model,
                     api_key=audit_api_key,
-                    base_url=audit_base_url
+                    base_url=audit_base_url,
+                    **options,
                 )
                 self.llm_auditor = LLMAuditor(
                     audit_llm,
@@ -124,6 +141,17 @@ class RuleAwareAgent(BaseAgent):
         if "TRADE_DONE" in squashed and len(squashed) <= 32:
             return True
         return False
+
+    @staticmethod
+    def _valid_close_all_target(args: Dict[str, Any]) -> bool:
+        symbol, market = args.get("symbol"), args.get("market")
+        if not isinstance(symbol, str) or market not in ("CRYPTO", "US"):
+            return False
+        try:
+            resolve_symbol_market(symbol, market)
+        except ValueError:
+            return False
+        return True
 
     @staticmethod
     def _has_filled_trade(item: Dict[str, Any]) -> bool:
@@ -155,6 +183,7 @@ class RuleAwareAgent(BaseAgent):
         on_step: Optional[Callable[[Dict], None]] = None,
         trace_id: Optional[str] = None,
         decision_round_id: Optional[str] = None,
+        round_context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Execute rule-aware decision making process
@@ -173,16 +202,41 @@ class RuleAwareAgent(BaseAgent):
         agent_logger.info(f"Portfolio: {json.dumps(portfolio, ensure_ascii=False)}")
         agent_logger.info(f"Prices: {json.dumps(prices, ensure_ascii=False)}")
         
+        scorer = None
+        profile = "core.rule-aware.default"
+        trace = []
+        report = ""
+        if getattr(self, "rule_scoring_protocol", "legacy") == "round_v1":
+            if self.prompt_resolver.get_profile(profile).id != profile:
+                raise ValueError("round_v1 requires the built-in Rule Aware profile")
+            profile = "core.rule-round.default"
+            source = {**portfolio, **(round_context or {})}
+            scorer = RoundScorer(self.compliance_auditor, source, prices, decision_round_id,
+                                 source.get("experiment_id") or self.rule_run_id)
+            downstream = on_step
+
+            def on_step(message):
+                trace.append(message)
+                if downstream:
+                    downstream(message)
+
+            try:
+                scorer.begin()
+            except Exception as exc:
+                scorer.errors.append(f"initial state: {type(exc).__name__}")
+
         # Get current time
         tz_utc_8 = timezone(timedelta(hours=8))
-        current_time = datetime.now(tz_utc_8).strftime("%Y-%m-%d %H:%M:%S")
+        clock = (scorer.at.replace(tzinfo=timezone.utc).astimezone(tz_utc_8)
+                 if scorer else datetime.now(tz_utc_8))
+        current_time = clock.strftime("%Y-%m-%d %H:%M:%S")
         
         # Format rules for prompt
         rule_documents = self.rule_engine.format_rules_for_prompt()
         
         # Build system prompt with rules
         system_prompt = self.prompt_resolver.render_slot(
-            "core.rule-aware.default",
+            profile,
             "system",
             {
                 "rule_documents": rule_documents,
@@ -213,7 +267,7 @@ class RuleAwareAgent(BaseAgent):
                 # Add reminder when running low on steps
                 if remaining_steps <= AgentConfig.STEP_REMINDER_THRESHOLD and remaining_steps > 1:
                     reminder = self.prompt_resolver.render_slot(
-                        "core.rule-aware.default",
+                        profile,
                         "reminder",
                         {"remaining_steps": remaining_steps},
                     ).content
@@ -263,7 +317,13 @@ class RuleAwareAgent(BaseAgent):
                 full_content = accumulated_content if accumulated_content else msg_content
 
                 # ── NEW PROTOCOL: agent uses execute_trade tool then outputs <TRADE_DONE> ──
-                if self._is_trade_done_message(full_content):
+                if scorer:
+                    first, _, body = msg_content.strip().partition("\n")
+                    if not getattr(resp, "tool_calls", None) and first.strip() == "<TRADE_DONE>":
+                        report = body.strip()
+                        trade_done_detected = True
+                        break
+                elif self._is_trade_done_message(full_content):
                     logger.info("TRADE_DONE signal detected — ending multi-trade session")
                     trade_done_detected = True
                     break
@@ -281,21 +341,48 @@ class RuleAwareAgent(BaseAgent):
                         logger.info(f"Calling tool: {func_name} with args: {args}")
                         agent_logger.info(f"Executing tool '{func_name}' with args: {json.dumps(args, ensure_ascii=False)}")
 
-                        # Execute tool - get tool from registry and call it
+                        # Keep the provider name in the trace. Use the same trade name for
+                        # runtime call IDs and scoring, including namespaced core calls.
+                        tool_name = func_name.rsplit(":", 1)[-1] if scorer is not None else func_name
+                        is_trade = tool_name == "execute_trade" or (
+                            scorer is not None and tool_name == "core.execute_trade"
+                        )
+                        round_close = (
+                            scorer is not None
+                            and (is_trade or tool_name == "public.execute_trade")
+                            and isinstance(args, dict)
+                            and str(args.get("operation")).strip().lower() == "close_all"
+                        )
                         try:
-                            result = self._invoke_llm_tool(
-                                func_name,
-                                args,
-                                tool_call_id=tc_id,
-                                decision_round_id=decision_round_id,
-                            )
+                            if round_close and not self._valid_close_all_target(args):
+                                result = {
+                                    "operation": "close_all",
+                                    "executed": False,
+                                    "reject_code": CLOSE_ALL_TARGET_REQUIRED,
+                                    "error": (
+                                        "Specify one valid symbol and its market (CRYPTO or US) "
+                                        "for close_all. Use a separate call per position."
+                                    ),
+                                }
+                            else:
+                                result = self._invoke_llm_tool(
+                                    "execute_trade" if is_trade else func_name,
+                                    args,
+                                    tool_call_id=tc_id,
+                                    decision_round_id=decision_round_id,
+                                )
                         except Exception as tool_err:
                             logger.error(f"Tool execution failed for {func_name}: {tool_err}", exc_info=True)
                             result = {"error": f"Tool execution failed: {str(tool_err)}"}
 
                         # Track execute_trade calls for tool-mode compliance audit
-                        if func_name == "execute_trade" and isinstance(result, dict):
+                        if (is_trade or round_close) and isinstance(result, dict):
                             executed_trades.append({"args": args, "result": result})
+                            if scorer and scorer.states:
+                                try:
+                                    scorer.observe(tc_id, args, result)
+                                except Exception as exc:
+                                    scorer.errors.append(f"{tc_id}: {type(exc).__name__}: {exc}")
                             logger.info(f"execute_trade recorded: op={args.get('operation')} sym={args.get('symbol')} executed={result.get('executed')}")
 
                         # Log result
@@ -335,7 +422,13 @@ class RuleAwareAgent(BaseAgent):
                     # Don't reset accumulated_content here - it will be used in next iteration
 
             # ── Post-loop: build decision for tool-mode (TRADE_DONE) sessions ──
-            if trade_done_detected and decision is None:
+            if scorer and trade_done_detected:
+                decision = {
+                    "protocol": "tool", "executed_trades": executed_trades,
+                    "termination_reason": "trade_done" if scorer.seen else "hold",
+                    "reason": report or "Missing final report",
+                }
+            elif trade_done_detected and decision is None:
                 decision = self._build_tool_mode_decision(
                     executed_trades, accumulated_content,
                     {**portfolio, "decision_round_id": decision_round_id}, prices
@@ -360,6 +453,45 @@ class RuleAwareAgent(BaseAgent):
             decision["protocol"] = "tool"
             decision["executed_trades"] = executed_trades
         
+        if scorer:
+            termination = decision["termination_reason"]
+            try:
+                audit = scorer.finish(termination, report)
+            except Exception as exc:
+                scorer.errors.append(f"scoring: {type(exc).__name__}: {exc}")
+                audit = scorer.audit(termination)
+            decision["compliance_audit"] = audit
+            detail = audit["round_v1"]
+            detail.update(report=report, trace_id=trace_id, round_id=decision_round_id,
+                          step_count=len(trace), rules=rule_documents)
+            sections = re.split(
+                r"(?m)^\s*\[(Reasoning & Market View|Trade Summary|Compliance Audit|Conflict Resolution)\]\s*",
+                report,
+            )
+            decision["agent_reasoning"] = {
+                key: text.strip() for key, text in zip(sections[1::2], sections[2::2])
+            }
+            if not report and termination != "llm_error":
+                detail["audit_status"] = "missing_report"
+                decision["llm_audit"] = {"final_normalized_score": 0.0, "missing_report": True}
+            elif termination == "llm_error" or scorer.errors:
+                detail["audit_status"] = "error"
+            else:
+                detail["audit_status"] = "pending"
+                offline = os.getenv("AUDIT_OFFLINE", "false").strip().lower() in ("true", "1", "yes")
+                if self.enable_llm_audit and self.llm_auditor and not offline:
+                    try:
+                        decision["llm_audit"] = self.llm_auditor.audit_round(audit, trace)
+                        detail["audit_status"] = "complete"
+                    except Exception as exc:
+                        detail.update(audit_status="error", audit_error=type(exc).__name__)
+
+            decision["llm_audit"] = {
+                **decision.get("llm_audit", {}), "protocol": "round_v1",
+                "run_id": scorer.run_id, "round_id": decision_round_id,
+                "audit_status": detail["audit_status"],
+            }
+
         # Log final decision
         agent_logger.info("=== Final Decision ===")
         agent_logger.info(json.dumps(decision, ensure_ascii=False, indent=2))

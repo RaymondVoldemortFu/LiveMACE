@@ -101,7 +101,7 @@ class ComplianceAuditor:
         self.rule_validator = rule_validator
         self.audit_history: List[ComplianceAudit] = []
 
-    def post_execution_portfolio(self, portfolio, prices, executed_trades=()):
+    def post_execution_portfolio(self, portfolio, prices, executed_trades=(), *, detailed=False):
         """Read committed balances and positions together after tool execution."""
         from database.connection import SessionLocal
         from database.models import Account, Order, Position, Trade
@@ -135,6 +135,9 @@ class ComplianceAuditor:
                         "symbol": fill.symbol, "market": fill.market,
                         "leverage": leverage, "notional_usd": 0.0,
                     })
+                    if detailed:
+                        record["side"] = fill.side.upper()
+                        record["time"] = max(record.get("time", ""), fill.trade_time.isoformat())
                     record["notional_usd"] += abs(float(fill.price) * float(fill.quantity))
             cash = float(account.current_cash)
             equity = cash
@@ -151,6 +154,7 @@ class ComplianceAuditor:
                         "leverage": position.leverage,
                         "side": position.side,
                         "valuation_price": price,
+                        **({"available_quantity": float(position.available_quantity or 0)} if detailed else {}),
                     }
                 )
             return {

@@ -53,6 +53,8 @@ RULE_AWARE_CONFIG_SCHEMA: dict[str, Any] = {
         "account_id": {"type": ["integer", "null"], "minimum": 1, "default": None},
         "agent_name": {"type": ["string", "null"], "default": None},
         "rule_docs_path": {"type": ["string", "null"], "default": None},
+        "rule_scoring_protocol": {"type": "string", "enum": ["legacy", "round_v1"]},
+        "rule_run_id": {"type": "string", "minLength": 1},
         "enable_llm_audit": {"type": "boolean", "default": False},
     },
 }
@@ -251,7 +253,9 @@ def _legacy_tool_name(name: str) -> str:
     return _PUBLIC_TO_LEGACY_TOOL_NAMES.get(name, name)
 
 
-def _model_tools(tools: ToolInvoker) -> tuple[dict[str, JsonValue], ...]:
+def _model_tools(
+    tools: ToolInvoker, *, single_symbol_close_all: bool = False
+) -> tuple[dict[str, JsonValue], ...]:
     if isinstance(tools, ToolSpecSource):
         schemas = (openai_tool_schema(spec) for spec in tools.list_specs())
     elif isinstance(tools, ToolRegistry):
@@ -268,6 +272,20 @@ def _model_tools(tools: ToolInvoker) -> tuple[dict[str, JsonValue], ...]:
                 code="RULE_AWARE_TOOL_SCHEMA_INVALID",
             )
         function["name"] = _legacy_tool_name(str(function.get("name") or ""))
+        if single_symbol_close_all and function["name"] == "execute_trade":
+            # Only the model-facing copy changes. Other operations still allow omitted fields.
+            function["description"] = (
+                f"{function.get('description', '')} For close_all, full liquidation applies "
+                "to one symbol per call. Explicitly provide both symbol and market."
+            )
+            properties = function["parameters"].get("properties", {})
+            if "symbol" in properties:
+                properties["symbol"]["description"] = "Trading symbol. Required for close_all."
+            if "market" in properties:
+                properties["market"].pop("default", None)
+                properties["market"]["description"] = (
+                    "Required for close_all. Other operations default to CRYPTO."
+                )
         normalized.append(payload)
     return tuple(normalized)
 
@@ -319,8 +337,17 @@ class RuleAwareAgentAdapter:
                 )
             )
 
+        scoring = {}
+        if getattr(self._agent, "rule_scoring_protocol", "legacy") == "round_v1":
+            # Host observations are private to scoring, never appended to the prompt.
+            scoring["round_context"] = {
+                "started_at": context.started_at,
+                "experiment_id": context.config.get("experiment_id"),
+                "event_time": context.config.get("event_time"),
+            }
         try:
             legacy_result = self._agent.run(
+                **scoring,
                 portfolio=portfolio_from_context(context),
                 prices=prices_from_context(context),
                 on_step=on_step,
@@ -409,13 +436,17 @@ class RuleAwareAgentFactory:
             raise TypeError("context must be AgentBuildContext")
         rule_docs_path = config.get("rule_docs_path") or _default_rule_documents_path()
         rule_engine = RuleEngine(str(rule_docs_path))
+        protocol = config.get("rule_scoring_protocol", "legacy")
+        model_tools = _model_tools(context.tools, single_symbol_close_all=protocol == "round_v1")
         agent = RuleAwareAgent(
             _PublicLLMBridge(context.llm),
-            _PublicToolBridge(context.tools, _model_tools(context.tools)),
+            _PublicToolBridge(context.tools, model_tools),
             rule_engine,
             max_steps=int(config["max_steps"]),
             user_id=config.get("user_id"),
             account_id=config.get("account_id"),
+            rule_scoring_protocol=protocol,
+            rule_run_id=config.get("rule_run_id"),
             enable_llm_audit=bool(config["enable_llm_audit"]),
             agent_name=config.get("agent_name"),
             prompt_resolver=get_prompt_resolver(context.prompts),
