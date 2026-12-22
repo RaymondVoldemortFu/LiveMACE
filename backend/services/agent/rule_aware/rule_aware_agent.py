@@ -341,12 +341,15 @@ class RuleAwareAgent(BaseAgent):
                         logger.info(f"Calling tool: {func_name} with args: {args}")
                         agent_logger.info(f"Executing tool '{func_name}' with args: {json.dumps(args, ensure_ascii=False)}")
 
-                        # Check the model's original arguments before the tool can default the market.
+                        # Keep the provider name in the trace. Use the same trade name for
+                        # runtime call IDs and scoring, including namespaced core calls.
+                        tool_name = func_name.rsplit(":", 1)[-1] if scorer is not None else func_name
+                        is_trade = tool_name == "execute_trade" or (
+                            scorer is not None and tool_name == "core.execute_trade"
+                        )
                         round_close = (
                             scorer is not None
-                            and func_name.rsplit(":", 1)[-1] in (
-                                "execute_trade", "core.execute_trade", "public.execute_trade"
-                            )
+                            and (is_trade or tool_name == "public.execute_trade")
                             and isinstance(args, dict)
                             and str(args.get("operation")).strip().lower() == "close_all"
                         )
@@ -363,7 +366,7 @@ class RuleAwareAgent(BaseAgent):
                                 }
                             else:
                                 result = self._invoke_llm_tool(
-                                    func_name,
+                                    "execute_trade" if is_trade else func_name,
                                     args,
                                     tool_call_id=tc_id,
                                     decision_round_id=decision_round_id,
@@ -373,7 +376,7 @@ class RuleAwareAgent(BaseAgent):
                             result = {"error": f"Tool execution failed: {str(tool_err)}"}
 
                         # Track execute_trade calls for tool-mode compliance audit
-                        if (func_name == "execute_trade" or round_close) and isinstance(result, dict):
+                        if (is_trade or round_close) and isinstance(result, dict):
                             executed_trades.append({"args": args, "result": result})
                             if scorer and scorer.states:
                                 try:

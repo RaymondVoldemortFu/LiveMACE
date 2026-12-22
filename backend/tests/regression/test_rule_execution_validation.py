@@ -218,7 +218,10 @@ def worker(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "load_worker_input", load)
     monkeypatch.setattr(runner, "LLMClient", lambda **kw: env.model)
 
-    def run(*actions, report=DONE, parallel=False, name=None, comment="check", account_id=1):
+    def run(
+        *actions, report=DONE, parallel=False, name=None, comment="check", account_id=1,
+        tool_names=None,
+    ):
         env.serial += 1
         env.now += timedelta(minutes=1)
         rid = name or "round-" + str(env.serial)
@@ -227,7 +230,12 @@ def worker(tmp_path, monkeypatch):
         env.initial = ledger(sessions)
         env.states.clear()
         env.quotes.clear()
-        calls = [FakeToolCall(f"c{i}", "execute_trade", json.dumps(a)) for i, a in enumerate(actions)]
+        if tool_names is None:
+            tool_names = ["execute_trade"] * len(actions)
+        calls = [
+            FakeToolCall(f"c{i}", tool_name, json.dumps(action))
+            for i, (tool_name, action) in enumerate(zip(tool_names, actions, strict=True))
+        ]
         script = [FakeLLMResponse(comment, [c]) for c in calls]
         if calls and parallel:
             script = [FakeLLMResponse("batch", calls)]
@@ -421,6 +429,48 @@ def test_round_close_all_rejects_invalid_target_before_dispatch(worker, target):
     assert not d["errors"] and audit["gate_pass"] is True
     assert len(d["actions"]) == 1 and d["actions"][0]["operation"] == "hold"
     assert json.loads(worker.model.calls[1]["messages"][-1]["content"]) == request["result"]
+
+
+@pytest.mark.parametrize(
+    "actions, names, fills, gate",
+    [
+        ([buy()], ["provider:execute_trade"], 1, True),
+        ([buy()], ["functions:core.execute_trade"], 1, True),
+        ([buy(), buy(600, "ETH")], ["provider:execute_trade", "execute_trade"], 2, True),
+        ([buy(), buy(600, "ETH")], ["execute_trade", "provider:execute_trade"], 2, True),
+        ([reject(2800), buy()], ["provider:execute_trade", "execute_trade"], 1, False),
+        ([HOLD], ["provider:execute_trade"], 0, True),
+        ([buy(), HOLD], ["provider:execute_trade", "provider:execute_trade"], 1, True),
+        ([buy(), CLOSE_SOL], ["execute_trade", "provider:core.execute_trade"], 2, True),
+    ],
+)
+def test_namespaced_trade_scoring(worker, offline, actions, names, fills, gate):
+    audit = worker.run(*actions, parallel=True, tool_names=names)
+    verify(worker, audit, fills)
+    detail = audit["round_v1"]
+    assert [r["tool_call_id"] for r in detail["requests"]] == [f"c{i}" for i in range(len(names))]
+    assert detail["hold_count"] == (0 if fills else 1)
+    assert audit["gate_pass"] is gate
+    if not gate:
+        assert any(v["rule_id"] == "R0-04" and v["request"] == 1 for v in audit["violations"])
+
+    assert offline()["meta"]["complete"]
+    evidence = json.loads(worker.judge_calls[0]["messages"][1]["content"])
+    assert evidence["requests"] == detail["requests"]
+    trace = evidence["trace_before_final"]
+    assert [tc["function"]["name"] for tc in trace[0]["tool_calls"]] == names
+    assert [step["name"] for step in trace if step["role"] == "tool"] == names
+
+
+def test_namespaced_close_all_requires_explicit_market(worker):
+    worker.run(buy())
+    before = ledger(worker.sessions)
+    audit = worker.run(
+        dict(operation="close_all", symbol="SOL"), tool_names=["provider:execute_trade"]
+    )
+    (request,) = audit["round_v1"]["requests"]
+    assert request["result"]["reject_code"] == "CLOSE_ALL_TARGET_REQUIRED"
+    assert not worker.states and ledger(worker.sessions) == before
 
 
 def test_round_close_all_us_preserves_crypto_position(worker, monkeypatch):
